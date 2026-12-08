@@ -76,7 +76,7 @@ describe('createTransport', () => {
     const t = createTransport('https://cue.example.workers.dev', 'secret')
     const r = await t.requestSuggestions({ mode: 'date', transcript: 'hi' })
     expect(r.ok).toBe(false)
-    if (!r.ok) expect(r.error).toMatch(/Failed to fetch/)
+    if (!r.ok) expect(r.error).toMatch(/Worker network failure/)
   })
 
   // ─── v0.4.0: utterances field on /transcribe response ─────────────

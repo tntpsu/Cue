@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   test:
@@ -19,3 +18,11 @@ jobs:
       - run: npm test
       - name: app.json lint
         run: node scripts/lint-app-json.mjs
+      - name: Check shared quirks
+        run: bash scripts/check-quirks.sh
+      - name: SDK floor and simulator
+        run: |
+          npm exec -- vitest run tests/sdk-floor.test.ts
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth libwebkit2gtk-4.1-0 libasound2t64
+          xvfb-run -a bash scripts/simulator-ci.sh

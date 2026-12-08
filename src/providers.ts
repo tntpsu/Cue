@@ -99,13 +99,13 @@ export function keyLooksValid(kind: KeyKind, key: string): boolean {
   return false
 }
 
-export function explainProviderHttp(kind: KeyKind, status: number, body: string): string {
+export function explainProviderHttp(kind: KeyKind, status: number): string {
   const who = kind === 'deepgram' ? 'Deepgram' : kind === 'anthropic' ? 'Anthropic' : 'OpenAI'
   if (status === 401 || status === 403) return `${who} rejected the API key. Check the ${who} key in phone settings.`
   if (status === 402) return `${who} says the account has no credit. Add billing on your ${who} account.`
   if (status === 429) return `${who} rate-limited or out of quota. Slow down or check your ${who} usage.`
-  if (status >= 500) return `${who} server error (${status}): ${body.slice(0, 100)}`
-  return `${who} HTTP ${status}: ${body.slice(0, 120)}`
+  if (status >= 500) return `${who} server error (${status}). Try again.`
+  return `${who} HTTP ${status}. Check provider setup in phone settings.`
 }
 
 // Deepgram times utterances in seconds from the start of the chunk.
@@ -118,6 +118,7 @@ export async function transcribeDirect(
   pcm: Uint8Array,
   deepgramKey: string,
   fetchImpl: FetchLike = fetch,
+  signal?: AbortSignal,
 ): Promise<TranscribeResult> {
   try {
     const body = new Blob([toArrayBuffer(wavWrap(pcm))], { type: 'audio/wav' })
@@ -125,10 +126,11 @@ export async function transcribeDirect(
       method: 'POST',
       headers: { Authorization: `Token ${deepgramKey}`, 'Content-Type': 'audio/wav' },
       body,
+      signal,
+      redirect: 'error',
     })
     if (!resp.ok) {
-      const txt = await resp.text().catch(() => '')
-      return { ok: false, status: resp.status, error: explainProviderHttp('deepgram', resp.status, txt) }
+      return { ok: false, status: resp.status, error: explainProviderHttp('deepgram', resp.status) }
     }
     const json = (await resp.json()) as {
       results?: {
@@ -146,9 +148,8 @@ export async function transcribeDirect(
       }))
       .filter(u => u.text.length > 0)
     return { ok: true, text, utterances }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { ok: false, status: null, error: `Network failure: ${msg.slice(0, 120)}` }
+  } catch {
+    return { ok: false, status: null, error: 'Deepgram network failure. Check connection.' }
   }
 }
 
@@ -218,10 +219,9 @@ export async function suggestDirect(
         },
       }
   try {
-    const resp = await fetchImpl(req.url, req.init)
+    const resp = await fetchImpl(req.url, { ...req.init, redirect: 'error' })
     if (!resp.ok) {
-      const txt = await resp.text().catch(() => '')
-      return { ok: false, status: resp.status, error: explainProviderHttp(provider, resp.status, txt) }
+      return { ok: false, status: resp.status, error: explainProviderHttp(provider, resp.status) }
     }
     const json = (await resp.json()) as {
       content?: Array<{ text?: string }>
@@ -231,8 +231,7 @@ export async function suggestDirect(
       ? (json.content?.[0]?.text ?? '')
       : (json.choices?.[0]?.message?.content ?? '')
     return { ok: true, suggestions: parseNumberedList(text) }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { ok: false, status: null, error: `Network failure: ${msg.slice(0, 120)}` }
+  } catch {
+    return { ok: false, status: null, error: 'AI provider network failure. Check connection.' }
   }
 }

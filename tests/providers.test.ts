@@ -82,7 +82,7 @@ describe('transcribeDirect', () => {
     expect((bad as { error: string }).error).toMatch(/Deepgram rejected the API key/)
     const down = await transcribeDirect(new Uint8Array(10), 'k', async () => { throw new Error('Load failed') })
     expect(down).toMatchObject({ ok: false, status: null })
-    expect((down as { error: string }).error).toMatch(/Network failure: Load failed/)
+    expect((down as { error: string }).error).toMatch(/network failure\. Check connection/)
   })
 })
 

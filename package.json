@@ -1,12 +1,13 @@
 {
   "name": "cue",
   "private": true,
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "dev:worker": "node scripts/dev-worker.mjs",
     "build": "tsc && vite build",
+    "build:icon": "node scripts/build-hub-icon.mjs store-assets/hub-icon.txt store-assets/hub-icon.png",
     "preview": "vite preview",
     "qr": "evenhub qr",
     "lint:app-json": "node scripts/lint-app-json.mjs",
@@ -23,12 +24,13 @@
     "test:worker": "cd worker-template && node scripts/test-worker.mjs",
     "test:webkit": "node scripts/test-webkit.mjs",
     "test:all": "npm run test && npm run lint:app-json",
+    "agent:spike": "node scripts/even-ai-spike.mjs",
     "test:webkit:layout": "node scripts/test-webkit-layout.mjs",
     "hub:session": "node scripts/grab-from-debug-chrome.mjs",
     "test:backends": "vitest run tests/backends.live.test.ts"
   },
   "devDependencies": {
-    "@evenrealities/evenhub-cli": "^0.2.0",
+    "@evenrealities/evenhub-cli": "0.3.1",
     "@evenrealities/evenhub-simulator": "^0.9.5",
     "@evenrealities/pretext": "^0.1.4",
     "jsdom": "^29.0.2",
