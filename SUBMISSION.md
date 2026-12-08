@@ -1,8 +1,9 @@
 # Even Hub Submission
 
 Use [store-listing.json](store-listing.json) for the name, tagline, long description,
-search tags, portal icon text, and six 576 x 288 screenshots. Use CUE on the
-24 x 24 portal icon canvas. Run `npm ci && npm run deploy` to create `cue.ehpk`
+search tags and six 576 x 288 screenshots. For CLI upload use the 24 x 24
+`store-assets/hub-icon.png` or use CUE on the portal's icon canvas.
+Run `npm ci && npm run deploy` to create `cue.ehpk`
 with Even Hub CLI 0.3.1. This does not upload or publish.
 
 Direct mode sends audio to Deepgram and transcript context to the selected
