@@ -2,7 +2,7 @@
   "package_id": "com.philtullai.cue",
   "edition": "202601",
   "name": "Cue",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "min_app_version": "2.2.10",
   "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
@@ -13,7 +13,7 @@
     },
     {
       "name": "network",
-      "desc": "Sends audio to Deepgram and transcript context to Anthropic or OpenAI using API keys you paste in phone settings; keys stay on your phone. Optionally routes through your own Cloudflare Worker instead. No other hosts.",
+      "desc": "Sends audio to Deepgram and transcript context to Anthropic or OpenAI. Your keys go only to those providers. An optional, fixed-origin Cloudflare Worker can proxy these requests instead.",
       "whitelist": [
         "https://api.deepgram.com",
         "https://api.anthropic.com",

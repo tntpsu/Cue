@@ -201,7 +201,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     installFakeFetch({ calls })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
     })
     fake.invokeTap('glasses')
@@ -220,7 +220,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
     })
     fake.invokeTap('glasses')
@@ -244,7 +244,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
     })
     fake.invokeTap('glasses')
@@ -272,7 +272,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '0',  // I am speaker A
     })
@@ -305,7 +305,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
     })
     fake.invokeTap('glasses')
@@ -338,7 +338,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '-1',  // picker unset: only the tag can say who is who
     })
@@ -372,7 +372,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '0',  // picker says A is me: wrong for chunk 1
     })
@@ -401,7 +401,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '-1',
       'cue:auto-wearer:v1': '0',
@@ -428,7 +428,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     })
     await bootMocked({
       'cue:privacy-agreed:v1': '1',
-      'cue:worker-url:v1': 'https://cue-test.workers.dev',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:calibrating:v1': '1',  // user just tapped Calibrate me
       'cue:wearer-speaker-id:v1': '-1', // none yet

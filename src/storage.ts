@@ -63,6 +63,7 @@ const KEY_AUTO_WEARER = 'cue:auto-wearer:v1'
 const KEY_DEEPGRAM_KEY = 'cue:deepgram-key:v1'
 const KEY_LLM_PROVIDER = 'cue:llm-provider:v1'
 const KEY_LLM_KEY = 'cue:llm-key:v1'
+const KEY_DIRECT_KEYS = 'cue:direct-keys:v2'
 
 export const DEFAULT_IDLE_AUTO_PAUSE_MIN = 5
 export const DEFAULT_WEARER_SPEAKER_ID = -1
@@ -223,6 +224,14 @@ export interface StoredDirectKeys {
 }
 
 export async function getDirectKeys(): Promise<StoredDirectKeys> {
+  const saved = await readRaw(KEY_DIRECT_KEYS)
+  if (saved) {
+    try {
+      const keys = JSON.parse(saved) as StoredDirectKeys
+      if (typeof keys.deepgramKey === 'string' && typeof keys.llmKey === 'string' &&
+          (keys.llmProvider === 'openai' || keys.llmProvider === 'anthropic')) return keys
+    } catch { /* Read legacy settings below. */ }
+  }
   const provider = await readRaw(KEY_LLM_PROVIDER)
   return {
     deepgramKey: (await readRaw(KEY_DEEPGRAM_KEY)) ?? '',
@@ -232,7 +241,13 @@ export async function getDirectKeys(): Promise<StoredDirectKeys> {
 }
 
 export async function setDirectKeys(keys: StoredDirectKeys): Promise<void> {
-  await writeRaw(KEY_DEEPGRAM_KEY, keys.deepgramKey.trim())
-  await writeRaw(KEY_LLM_PROVIDER, keys.llmProvider)
-  await writeRaw(KEY_LLM_KEY, keys.llmKey.trim())
+  const value = JSON.stringify(keys)
+  if (bridge) {
+    if (!await bridge.setStorage(KEY_DIRECT_KEYS, value)) throw new Error('Could not save provider settings.')
+  } else {
+    window.localStorage.setItem(KEY_DIRECT_KEYS, value)
+  }
+  await writeRaw(KEY_DEEPGRAM_KEY, '')
+  await writeRaw(KEY_LLM_KEY, '')
+  await writeRaw(KEY_LLM_PROVIDER, '')
 }

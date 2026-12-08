@@ -39,6 +39,7 @@
   },
   "third_party_services": [
     "Deepgram (speech-to-text, user's own API key)",
-    "Anthropic or OpenAI (LLM, user's own API key)"
+    "Anthropic or OpenAI (LLM, user's own API key)",
+    "Optional Cloudflare Worker (audio and transcript)"
   ]
 }

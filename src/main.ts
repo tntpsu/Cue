@@ -47,7 +47,7 @@ import {
   setWorkerUrl,
 } from './storage'
 import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
-import { keyLooksValid } from './providers'
+import { isAllowedWorker, validateDirectKeys, WORKER_ORIGINS } from './setup'
 import {
   appendTurn,
   batteryHeaderSuffix,
@@ -91,7 +91,8 @@ let isRealMode = false // true when transport.ready (provider keys or Worker con
 // transport is rebuilt from these + the Worker fields whenever either changes.
 let directKeys: { deepgramKey: string; llmProvider: 'anthropic' | 'openai'; llmKey: string } = { deepgramKey: '', llmProvider: 'anthropic', llmKey: '' }
 function rebuildTransport(workerUrl: string, bearerToken: string): void {
-  transport = createBestTransport({ keys: directKeys, workerUrl: workerUrl.trim(), bearerToken: bearerToken.trim() })
+  const url = workerUrl.trim()
+  transport = createBestTransport({ keys: directKeys, workerUrl: isAllowedWorker(url) ? url : '', bearerToken: bearerToken.trim() })
   isRealMode = transport.ready
 }
 let liveTranscript = '' // accumulated final transcripts
@@ -273,7 +274,8 @@ root.innerHTML = `
         LLM you pick, using keys you paste here. Keys stay on this phone and go
         only to those providers; you pay them for usage. Get keys at
         console.deepgram.com and console.anthropic.com or platform.openai.com.
-        Without keys (or a Worker below), Cue runs in mock mode.
+        Test and save sends a short silent sample and canned text (provider charges may apply).
+        Leave both fields empty to use the Worker below or try demo mode.
       </p>
       <div style="display: grid; gap: .25rem; max-width: 520px;">
         <label>LLM provider
@@ -284,8 +286,8 @@ root.innerHTML = `
         </label>
         <label>LLM API key <input id="llm-key" type="password" autocomplete="off" placeholder="sk-ant-... or sk-..." style="padding: .35rem; width: 100%; box-sizing: border-box; font-family: monospace;" /></label>
         <label>Deepgram API key <input id="deepgram-key" type="password" autocomplete="off" placeholder="40-character key" style="padding: .35rem; width: 100%; box-sizing: border-box; font-family: monospace;" /></label>
-        <button id="save-keys" type="button" style="margin-top: .25rem; padding: .35rem .7rem; cursor: pointer; max-width: 200px;">Save keys</button>
-        <p id="keys-status" style="color: #2a2; font-size: .85em; min-height: 1.2em;"></p>
+        <button id="save-keys" type="button" style="margin-top: .25rem; padding: .35rem .7rem; cursor: pointer; max-width: 200px;">Test and save keys</button>
+        <p id="keys-status" role="status" style="color: #2a2; font-size: .85em; min-height: 1.2em;"></p>
       </div>
     </section>
 
@@ -294,10 +296,10 @@ root.innerHTML = `
       <p style="color: #7b7b7b; font-size: .9em; max-width: 520px;">
         Instead of pasting provider keys, you can route audio through your own
         Cloudflare Worker that holds them (see worker-template/). Only used when
-        the keys above are not both set.
+        the keys above are not both set. This build permits only ${WORKER_ORIGINS.join(', ')}.
       </p>
       <div style="display: grid; gap: .25rem; max-width: 520px;">
-        <label>Worker URL <input id="worker-url" type="url" placeholder="https://cue-worker.your-sub.workers.dev" style="padding: .35rem; width: 100%; box-sizing: border-box;" /></label>
+        <label>Worker URL <input id="worker-url" type="url" placeholder="${WORKER_ORIGINS[0] ?? ''}" style="padding: .35rem; width: 100%; box-sizing: border-box;" /></label>
         <label>Bearer token <input id="worker-token" type="password" placeholder="(SHARED_SECRET from Worker)" style="padding: .35rem; width: 100%; box-sizing: border-box; font-family: monospace;" /></label>
         <button id="save-worker" type="button" style="margin-top: .25rem; padding: .35rem .7rem; cursor: pointer; max-width: 200px;">Save Worker config</button>
         <p id="worker-status" style="color: #2a2; font-size: .85em; min-height: 1.2em;"></p>
@@ -562,7 +564,7 @@ function renderGlasses(): string {
       idleLines.push(glassesNotice)
       idleLines.push('')
     }
-    idleLines.push(`${isRealMode ? '◎ live' : '◌ mock'} ready`)
+    idleLines.push(isRealMode ? '◎ live ready' : '◌ demo: add keys on phone')
     idleLines.push('[tap] start mic  [hold] menu')
     idleLines.push('[2x] cycle mode')
     return idleLines.join('\n')
@@ -786,14 +788,11 @@ async function startRealSession(): Promise<void> {
         void even?.render(renderGlasses())
       }
     })
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    lastTranscript = `(real-mode unavailable: ${msg.slice(0, 80)})`
-    // eslint-disable-next-line no-console
-    console.error('[cue] real-mode startMicSession failed:', msg)
-    isRealMode = false
-    resetMock()
-    startMockTimer()
+  } catch {
+    micOn = false
+    status.textContent = 'Worker unavailable. Check phone setup.'
+    status.style.color = '#c00'
+    setGlassesNotice('Worker unavailable. Check phone setup.', 6000)
     await paint()
     return
   }
@@ -1104,8 +1103,16 @@ saveIdleBtn.addEventListener('click', async () => {
 })
 
 saveWorkerBtn.addEventListener('click', async () => {
-  await setWorkerUrl(workerUrlInput.value)
-  await setWorkerToken(workerTokenInput.value)
+  const url = workerUrlInput.value.trim()
+  const token = workerTokenInput.value.trim()
+  if ((url || token) && (!isAllowedWorker(url) || !token)) {
+    workerStatus.style.color = '#c00'
+    workerStatus.textContent = 'Enter an allowed Worker URL and token, or clear both fields.'
+    setGlassesNotice('Check Worker setup on phone.', 5000)
+    return
+  }
+  await setWorkerUrl(url)
+  await setWorkerToken(token)
   // Re-initialize transport so the next mic session uses the new config.
   rebuildTransport(workerUrlInput.value, workerTokenInput.value)
   workerStatus.style.color = '#2a2'
@@ -1122,22 +1129,32 @@ saveWorkerBtn.addEventListener('click', async () => {
 
 saveKeysBtn.addEventListener('click', async () => {
   const provider = llmProviderSelect.value === 'openai' ? 'openai' as const : 'anthropic' as const
-  directKeys = { deepgramKey: deepgramKeyInput.value.trim(), llmProvider: provider, llmKey: llmKeyInput.value.trim() }
-  await setDirectKeys(directKeys)
-  rebuildTransport(workerUrlInput.value, workerTokenInput.value)
-  // Format hints only; the first real call is the actual validation.
-  const hints: string[] = []
-  if (directKeys.deepgramKey && !keyLooksValid('deepgram', directKeys.deepgramKey)) hints.push('Deepgram key does not look like a 40-character key')
-  if (directKeys.llmKey && !keyLooksValid(provider, directKeys.llmKey)) hints.push(`${provider === 'anthropic' ? 'Anthropic' : 'OpenAI'} key does not look like one`)
-  const complete = !!directKeys.deepgramKey && !!directKeys.llmKey
-  keysStatus.style.color = hints.length ? '#b60' : '#2a2'
-  keysStatus.textContent = !complete
-    ? 'Saved. Both keys are needed for live mode (Worker or mock will run).'
-    : hints.length
-      ? `Saved, but: ${hints.join('; ')}. Live mode will try anyway.`
-      : 'Saved. Live STT + LLM with your keys on next mic session.'
-  window.setTimeout(() => { keysStatus.textContent = '' }, 6000)
-  void paint()
+  const keys = { deepgramKey: deepgramKeyInput.value.trim(), llmProvider: provider, llmKey: llmKeyInput.value.trim() }
+  const clearing = !keys.deepgramKey && !keys.llmKey
+  saveKeysBtn.disabled = true
+  keysStatus.style.color = '#555'
+  keysStatus.textContent = clearing ? 'Clearing keys...' : 'Checking provider connections...'
+  try {
+    const error = clearing ? null : await validateDirectKeys(keys)
+    if (error) {
+      keysStatus.style.color = '#c00'
+      keysStatus.textContent = error
+      setGlassesNotice('Key check failed. See phone settings.', 6000)
+      return
+    }
+    await setDirectKeys(keys)
+    directKeys = keys
+    rebuildTransport(await getWorkerUrl(), await getWorkerToken())
+    keysStatus.style.color = '#2a2'
+    keysStatus.textContent = clearing ? 'Keys cleared. Worker or demo mode is ready.' : 'Both connections verified. Live mode is ready.'
+    setGlassesNotice(clearing ? 'Provider keys cleared.' : 'Provider keys verified.', 4000)
+  } catch {
+    keysStatus.style.color = '#c00'
+    keysStatus.textContent = 'Could not save keys. Try again.'
+    setGlassesNotice('Could not save keys. See phone.', 6000)
+  } finally {
+    saveKeysBtn.disabled = false
+  }
 })
 
 // --- bootstrap ---

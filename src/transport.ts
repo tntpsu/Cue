@@ -91,18 +91,18 @@ export function setTransportLogger(sink: ((entry: CueFetchLog) => void) | null):
 
 function explainHttp(status: number, body: string): string {
   if (status === 401) return 'Worker rejected bearer token. Check SHARED_SECRET in phone settings matches the value you set on the Worker.'
-  if (status === 405) return `Worker route exists but rejected the method. Most likely your Worker URL is OLD or wrong — verify it points at your latest deploy. (Body: ${body.slice(0, 80)})`
+  if (status === 405) return 'Worker rejected the method. Check the Worker URL and deployment.'
   if (status === 404) return 'Worker URL responded but /transcribe route is missing. Re-deploy worker-template/ to pick up the latest endpoint.'
   if (status === 500) {
     if (body.includes('DEEPGRAM_API_KEY not configured')) {
       return 'Worker is missing DEEPGRAM_API_KEY. Run `npx wrangler secret put DEEPGRAM_API_KEY` in worker-template/.'
     }
-    return `Worker internal error: ${body.slice(0, 120)}`
+    return 'Worker internal error. Check deployment.'
   }
   if (status === 429) return 'Deepgram rate-limited the worker. Slow down or check your Deepgram quota.'
-  if (status >= 500) return `Worker upstream error (${status}): ${body.slice(0, 120)}`
+  if (status >= 500) return `Worker upstream error (${status}). Try again.`
   if (status === 0) return 'Network failure (CORS, DNS, or no connectivity).'
-  return `HTTP ${status}: ${body.slice(0, 120)}`
+  return `Worker HTTP ${status}. Check phone settings.`
 }
 
 // Audio chunking — keep low enough that the user feels live, high enough
@@ -155,9 +155,8 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           clearTimeout(probeTimer),
         )
         if (!probe.ok) throw new Error(`worker /healthz returned ${probe.status}`)
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        throw new Error(`worker unreachable: ${msg.slice(0, 80)}`)
+      } catch {
+        throw new Error('Worker unreachable. Check connection and setup.')
       }
     },
     async transcribe(chunk) {
@@ -169,6 +168,8 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         method: 'POST',
         headers: { Authorization: `Bearer ${bearerToken}` },
         body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(15_000),
       })
       if (!resp.ok) {
         const txt = await resp.text().catch(() => '')
@@ -180,7 +181,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         error?: string
         utterances?: Array<{ speaker?: number; text?: string; confidence?: number; start?: number; end?: number }>
       }
-      if (!json.ok) return { ok: false, status: resp.status, error: json.error ?? 'transcribe failed' }
+      if (!json.ok) return { ok: false, status: resp.status, error: 'Worker transcription failed.' }
       const utterances: TranscriptUtterance[] = (json.utterances ?? [])
         .map(u => ({
           speaker: typeof u.speaker === 'number' ? u.speaker : 0,
@@ -200,12 +201,13 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           headers: { Authorization: `Bearer ${bearerToken}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ mode, transcript, customPrompt, recentSuggestions }),
           signal: ctrl.signal,
+          redirect: 'error',
         })
         if (!resp.ok) return { ok: false as const, error: `Worker HTTP ${resp.status}` }
-        return (await resp.json()) as { ok: true; suggestions: string[] } | { ok: false; error: string }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        return { ok: false as const, error: msg }
+        const result = (await resp.json()) as { ok: true; suggestions: string[] } | { ok: false }
+        return result.ok ? result : { ok: false as const, error: 'Worker could not suggest a reply.' }
+      } catch {
+        return { ok: false as const, error: 'Worker network failure. Check connection.' }
       } finally {
         clearTimeout(timer)
       }
@@ -223,7 +225,7 @@ function directBackend(keys: DirectKeys): TransportBackend {
       // surfaces a bad key with a provider-specific message instead.
     },
     async transcribe(chunk) {
-      return transcribeDirect(chunk, keys.deepgramKey.trim())
+      return transcribeDirect(chunk, keys.deepgramKey.trim(), fetch, AbortSignal.timeout(15_000))
     },
     async suggest({ mode, transcript, customPrompt, recentSuggestions }) {
       const ctrl = new AbortController()
@@ -334,17 +336,16 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       if (result.text && onTranscriptCb) {
         onTranscriptCb({ type: 'transcript', text: result.text, isFinal: true, utterances: result.utterances, roles, chunkMs })
       }
-    } catch (err) {
+    } catch {
       // Backends return errors rather than throwing; this is the last line
       // of defence so a surprise never wedges `inFlight`.
-      const msg = err instanceof Error ? err.message : String(err)
-      lastError = `network: ${msg.slice(0, 70)}`
+      lastError = 'network: transcription failed'
       logSink?.({
         ts: startedAt, url, method: 'POST',
         status: null, ms: Date.now() - startedAt, ok: false,
-        error: `Network failure: ${msg.slice(0, 120)}`, bytes: chunk.byteLength,
+        error: 'Network failure: transcription failed', bytes: chunk.byteLength,
       })
-      onErrorCb?.(`transcribe network error: ${msg.slice(0, 80)}`)
+      onErrorCb?.('Transcription network error. Check connection.')
     } finally {
       inFlight = false
     }

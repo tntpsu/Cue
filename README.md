@@ -4,7 +4,15 @@
 
 A multi-mode conversation coach for Even Realities G2 smart glasses. Listens to the conversation, surfaces 2-3 suggested responses on the display in real time. Pick a mode (Date / Argue calm / Sales close / Sting / Listen well / Interview / Trivia / Custom) to shape the suggestions. The app never speaks for you — it offers cues you say in your own voice.
 
-## Status: v0.8.0 (who-is-speaking from the Even speaker tag)
+## Status: v0.8.1 (public submission prep)
+
+In phone settings, select Anthropic or OpenAI and choose **Test and save keys**.
+Cue sends a silent audio sample and canned setup text to check both keys without
+opening the mic. Provider charges may apply. Both empty fields clear the keys;
+demo mode does not need keys. Only the Worker origin baked into the build is allowed.
+
+See [submission and privacy notes](SUBMISSION.md), [the Even AI spike](docs/even-ai.md),
+and [the changelog](CHANGELOG.md).
 
 > **v0.8.0 (2026-11-09):** Cue now decides **who said each line from the Even app's per-frame speaker tag**, not from Deepgram's speaker ids. The transport records every frame's `self` / `other` / `unknown` tag as ms spans within the 2.5 s chunk; Deepgram's utterance `start`/`end` places each utterance on those spans; an utterance whose tagged audio is at least 60 % self is yours, shown as "(you)" and kept out of the suggestion prompt. No calibration, no dropdown, no dropped audio. Why this replaces the picker: every chunk is its own Deepgram request, so speaker numbering restarts at 0 each chunk and "Speaker A" only ever meant "whoever spoke first in this chunk". The picker and Calibrate me remain as the fallback for utterances the tag cannot place (phone mic, older hosts, mixed short utterances); the new "Spot my voice with the glasses' speaker tag" setting (default on) turns the tag off. Overlay gains a `who you=N other=M untagged=K` line. Worker users: redeploy `worker-template/` to get utterance timing; without it each utterance is judged against the whole chunk. 178 unit + 7 e2e green.
 >
@@ -35,7 +43,7 @@ If you've deployed the personal Worker (see `worker-template/README.md`) and pas
 | v0.7.0 | Trivia mode: answers the question just asked (best answer, then runner-up). Per-mode `emphasizeFirstWord` / `dedupeSuggestions` flags replace the custom-mode special case; mock mode cycles only a mode's own entries when it has any. Sixth store screenshot. Tap-and-hold contextual menu (`src/menu.ts`): Switch to each mode, Calibrate me, Fresh topics; calibration now also prompts on the glasses. Overlay `dir` line tallies raw direction tag × speaker role. |
 | **v0.8.0** *(current)* | Wearer attribution from the Even speaker tag (`src/attribution.ts`): per-frame roles recorded as ms spans per chunk, Deepgram utterance timing mapped onto them, 60 % self over at least 300 ms tagged = you. Default on; picker + Calibrate me become the fallback for untagged utterances. Overlay `who` line. Worker returns utterance `start`/`end`. |
 
-## How it works (current v0.2.0)
+## How it works
 
 1. **One-time** — get a Deepgram API key (console.deepgram.com) and an Anthropic or OpenAI key, and paste them into the "Your API keys" section of phone-side settings. You pay those providers for usage. (Advanced alternative: deploy the personal Cloudflare Worker in [`worker-template/README.md`](worker-template/README.md) and paste its URL + bearer instead.)
 2. **Or skip it** — with neither keys nor a Worker, Cue runs in mock mode.

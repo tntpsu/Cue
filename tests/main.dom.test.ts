@@ -82,7 +82,7 @@ describe('Cue plugin DOM state machine', () => {
     const save = document.querySelector<HTMLButtonElement>('#save-worker')!
     const status = document.querySelector<HTMLElement>('#worker-status')!
 
-    url.value = 'https://example.workers.dev'
+    url.value = 'https://cue-worker.tullaipsu.workers.dev'
     token.value = 'super-secret-bearer'
     save.click()
     // Allow microtask + storage write.
