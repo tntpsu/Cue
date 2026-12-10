@@ -51,6 +51,7 @@ import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTran
 import { isAllowedWorker, validateDirectKeys, WORKER_ORIGINS } from './setup'
 import { exportMetrics, SessionMetrics } from './metrics'
 import { CLASSIFIER_PROMPT, classifierAnswer, isQuestion, questionScore, type QuestionSensitivity } from './questions'
+import { ANSWER_DETAIL, displayFrame, displayRows, isAnswerDetail, type AnswerDetail } from './detail'
 import {
   appendTurn,
   batteryHeaderSuffix,
@@ -616,7 +617,7 @@ function renderGlasses(): string {
   // Diagnostic stats — gated on showDebugOverlay. Default OFF; toggle
   // on via phone-side "Show diagnostic overlay on glasses." Same info
   // as before: audio frames flowing, chunk success rate, last error.
-  if (showDebugOverlay && isRealMode && transport) {
+  if (!answerDetail && showDebugOverlay && isRealMode && transport) {
     const s = transport.stats()
     lines.push(`audio frames=${s.framesReceived} chunks=${s.chunksFlushed}/${s.chunksOk}ok`)
     if (even) {
@@ -628,6 +629,11 @@ function renderGlasses(): string {
     if (s.lastError) {
       lines.push(`err: ${s.lastError}`)
     }
+  }
+  if (answerDetail) {
+    const fixed = lines.filter(Boolean).slice(0, 3)
+    const answers = suggestions.length ? suggestions.join(' ') : '(waiting for an answer)'
+    return [...fixed, ...displayRows(answers, ANSWER_DETAIL[answerDetail].rows), '[tap] toggle mic'].join('\n')
   }
   lines.push('')
   lines.push('—'.repeat(20))
@@ -654,7 +660,8 @@ async function paint(force = false, onAck?: () => void): Promise<void> {
   const tag = !agreedToPrivacy ? 'gate' : !micOn ? 'idle' : proactiveActive ? 'proactive' : 'live'
   // eslint-disable-next-line no-console
   console.log(`[cue:state] mode=${currentMode} mic=${micOn ? 'on' : 'off'} stage=${tag} suggestions=${suggestions.length}`)
-  void even.render(renderGlasses(), force, onAck).catch(() => {
+  const raw = renderGlasses()
+  void even.render(answerDetail ? displayFrame(raw.split('\n')) : raw, force, onAck).catch(() => {
     status.textContent = 'Display unavailable. Reopen Cue if it does not recover.'
   })
 }
@@ -1018,6 +1025,7 @@ async function maybeRequestSuggestions(): Promise<void> {
       mode,
       transcript: questionOnly.checked ? askedText : liveTranscript,
       customPrompt,
+      detail: answerDetail ?? undefined,
       // v0.4.2: send recent suggestions so worker can dedupe — no LLM
       // re-emitting the same advice 3 times in a row. Trivia opts out: a
       // repeated question deserves the same answer.
@@ -1171,20 +1179,26 @@ questionPanel.innerHTML = `
   <label>Sensitivity <select id="question-sensitivity"><option value="low">Punctuation only</option>
   <option value="medium" selected>Balanced</option><option value="high">More inclusive</option></select></label><br>
   <label><input id="question-classifier" type="checkbox"> Ask the AI about borderline questions (extra paid calls)</label>
+  <label>Answer detail <select id="answer-detail"><option value="">Coach defaults</option>
+  <option value="short">Short</option><option value="medium">Medium</option><option value="detailed">Detailed</option></select></label>
 `
 metricsPanel.after(questionPanel)
 const questionOnly = questionPanel.querySelector<HTMLInputElement>('#question-only')!
 const questionClassifier = questionPanel.querySelector<HTMLInputElement>('#question-classifier')!
 const questionSensitivity = questionPanel.querySelector<HTMLSelectElement>('#question-sensitivity')!
+const answerDetailInput = questionPanel.querySelector<HTMLSelectElement>('#answer-detail')!
+let answerDetail: AnswerDetail | null = null
 function selectedSensitivity(): QuestionSensitivity {
   const value = questionSensitivity.value
   return value === 'low' || value === 'high' ? value : 'medium'
 }
 const QUESTION_SETTINGS = 'cue:questions:v1'
 questionPanel.addEventListener('change', () => {
+  answerDetail = isAnswerDetail(answerDetailInput.value) ? answerDetailInput.value : null
   void even?.setStorage(QUESTION_SETTINGS, JSON.stringify({
-    only: questionOnly.checked, classifier: questionClassifier.checked, sensitivity: selectedSensitivity(),
+    only: questionOnly.checked, classifier: questionClassifier.checked, sensitivity: selectedSensitivity(), detail: answerDetail,
   }))
+  void paint()
 })
 const metricsSummary = metricsPanel.querySelector<HTMLInputElement>('#metrics-summary')!
 const metricsTranscript = metricsPanel.querySelector<HTMLInputElement>('#metrics-transcript')!
@@ -1349,6 +1363,8 @@ async function bootstrap(): Promise<void> {
       questionOnly.checked = q.only === true
       questionClassifier.checked = q.classifier === true
       if (q.sensitivity === 'low' || q.sensitivity === 'high') questionSensitivity.value = q.sensitivity
+      answerDetail = isAnswerDetail(q.detail) ? q.detail : null
+      answerDetailInput.value = answerDetail ?? ''
     } catch { /* Malformed settings fall back to balanced, local detection. */ }
   }
 

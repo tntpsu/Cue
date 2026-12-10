@@ -4,7 +4,9 @@
 
 A multi-mode conversation coach for Even Realities G2 smart glasses. Listens to the conversation, surfaces 2-3 suggested responses on the display in real time. Pick a mode (Date / Argue calm / Sales close / Sting / Listen well / Interview / Trivia / Custom) to shape the suggestions. The app never speaks for you — it offers cues you say in your own voice.
 
-## Status: v0.8.4 (question detection)
+## Status: v0.8.5 (answer detail)
+
+Choose Short, Medium or Detailed answer output in phone settings, or keep the existing coach defaults.
 
 Use Question detection on the phone to enable question-only answers, adjust sensitivity, or opt into paid borderline classification.
 
