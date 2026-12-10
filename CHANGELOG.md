@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.7
+
+- Show an estimated running session cost and optional warning on the phone and glasses.
+
 ## 0.8.6
 
 - Add optional S1/S2 captions and a confirmed-other-speaker question filter; compare caption latency with labels on and off using the field checklist.

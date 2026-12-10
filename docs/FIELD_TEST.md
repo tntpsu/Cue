@@ -25,6 +25,11 @@ p50/p95, sample counts, missed captions, and cost. In confirmed-other mode,
 alternate wearer and guest questions and repeat on phone fallback. Check that
 the guest's timed, tagged questions get answers and untagged questions do not.
 
+For the cost warning, set USD 0.0001 before starting a short live session.
+Verify the warning on both displays, keep asking questions after it appears,
+and start a second session to verify it resets. Compare the export with the
+provider dashboards. Costs marked partial are not a safe billing limit.
+
 On G2/R1 also check no mic permission, stop while STT is in flight, full-screen
 long/non-ASCII text, short vs long layout, cap warning, and summary. In the
 phone app verify JSON/CSV download or use the visible export text; verify

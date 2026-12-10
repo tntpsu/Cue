@@ -51,6 +51,7 @@ import {
 import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
 import { isAllowedWorker, validateDirectKeys, WORKER_ORIGINS } from './setup'
 import { exportMetrics, SessionMetrics } from './metrics'
+import { costLimitReached, formatCost, parseCostCap } from './cost-cap'
 import { CLASSIFIER_PROMPT, classifierAnswer, isQuestion, questionScore, type QuestionSensitivity } from './questions'
 import { ANSWER_DETAIL, displayFrame, displayRows, isAnswerDetail, type AnswerDetail } from './detail'
 import {
@@ -105,6 +106,8 @@ let lastAudioAt = 0
 let audioFramesSeen = 0
 let sessionSpeakerLabels = false
 let sessionOthersOnly = false
+let sessionCostCap: number | null = null
+let capReached = false
 let isRealMode = false // true when transport.ready (provider keys or Worker configured)
 // v0.5.0: provider keys from phone settings. Hydrated at bootstrap; the
 // transport is rebuilt from these + the Worker fields whenever either changes.
@@ -590,6 +593,9 @@ function renderGlasses(): string {
   }
   // Live view.
   const lines: string[] = [header, '']
+  const cost = renderSessionCost()
+  if (cost) lines.push(cost)
+  if (transportAlert) lines.push(`ERR ${transportAlert}`)
   if (glassesNotice) lines.push(glassesNotice)
   // v0.4.0: render up to MAX_DISPLAYED_TURNS of the rolling conversation
   // with [A]/[B] speaker labels. Wearer's turns marked "(you)" so the
@@ -607,15 +613,6 @@ function renderGlasses(): string {
     lines.push(trunc(lastTranscript, 100))
   } else {
     lines.push(proactiveActive ? 'Fresh topics:' : 'Listening…')
-  }
-  // Transport failure banner. Deliberately NOT gated on showDebugOverlay:
-  // this is the difference between "nobody is talking" and "your key expired",
-  // and the wearer cannot tell those apart from the display alone.
-  if (transportAlert) {
-    // Plain ASCII on purpose: '⚠' (U+26A0) measures 4px in the firmware font,
-    // i.e. it is missing and would draw as a box — the very bug this banner
-    // exists to make visible.
-    lines.push(`ERR ${transportAlert}`)
   }
   // Diagnostic stats — gated on showDebugOverlay. Default OFF; toggle
   // on via phone-side "Show diagnostic overlay on glasses." Same info
@@ -667,6 +664,25 @@ async function paint(force = false, onAck?: () => void): Promise<void> {
   void even.render(answerDetail ? displayFrame(raw.split('\n')) : raw, force, onAck).catch(() => {
     status.textContent = 'Display unavailable. Reopen Cue if it does not recover.'
   })
+}
+
+function updateBillingStats(active: CueTransport | null, session: SessionMetrics): void {
+  const stats = active?.stats()
+  session.audioMinutes = (stats?.audioMs ?? 0) / 60_000
+  session.diarizedMinutes = (stats?.diarizedMs ?? 0) / 60_000
+  session.sttRequests = stats?.chunksFlushed ?? 0
+  session.sttFailures = session.sttRequests - (stats?.chunksOk ?? 0)
+}
+
+function renderSessionCost(): string | undefined {
+  if (!sessionTransport || !metrics) return
+  updateBillingStats(sessionTransport, metrics)
+  const usd = metrics.estimatedUsd()
+  const amount = formatCost(usd, metrics.estimateIncomplete())
+  capReached ||= costLimitReached(usd, sessionCostCap)
+  const label = capReached ? `Cost cap reached: ${amount}` : `Cost: ${amount}`
+  if (metricsCostLive.textContent !== label) metricsCostLive.textContent = label
+  return label
 }
 
 // --- mock-mode driver ---
@@ -735,6 +751,9 @@ async function toggleMic(): Promise<void> {
     questionText = ''
     sessionOthersOnly = othersOnly.checked
     sessionSpeakerLabels = speakerLabels.checked
+    sessionCostCap = costCap
+    capReached = false
+    metricsCostLive.textContent = 'No live session.'
     suggestionInFlight = false
     // User re-engaged after auto-pause — clear the stale notice.
     autoPausedReason = ''
@@ -772,17 +791,15 @@ async function stopSession(): Promise<void> {
   if (active) await Promise.all([even?.stopMic(), active.endMicSession()])
   sessionTransport = null
   if (metrics) {
-    const stats = active?.stats()
-    metrics.audioMinutes = (stats?.audioMs ?? 0) / 60_000
-    metrics.diarizedMinutes = (stats?.diarizedMs ?? 0) / 60_000
-    metrics.sttRequests = stats?.chunksFlushed ?? 0
-    metrics.sttFailures = metrics.sttRequests - (stats?.chunksOk ?? 0)
+    updateBillingStats(active, metrics)
     const failures = (even?.getDisplayFailures?.() ?? 0) - displayFailuresAtStart
     const record = metrics.snapshot(failures, metricsTranscript.checked ? liveTranscript : '', currentMode, endedAt)
+    const amount = formatCost(record.estimatedUsd, record.estimateIncomplete)
+    if (active) metricsCostLive.textContent = `Last session: ${amount}`
     metrics = null
     try {
       await saveMetrics(record)
-      if (metricsSummary.checked) setGlassesNotice(`Session: ${Math.round(record.durationMs / 60_000)} min | ${record.llmRequests} replies requested`, 6500)
+      if (metricsSummary.checked) setGlassesNotice(`Session: ${Math.round(record.durationMs / 60_000)} min | ${active ? amount : 'demo'}`, 6500)
     } catch {
       setGlassesNotice('Session metrics could not be saved.', 6000)
     }
@@ -1171,6 +1188,9 @@ const metricsPanel = document.createElement('section')
 metricsPanel.innerHTML = `
   <h2>Session metrics</h2>
   <p>Stored on this phone. Exports omit conversation text unless you opt in.</p>
+  <label>Cost warning, USD <input id="cost-cap" type="text" inputmode="decimal" placeholder="Off"></label>
+  <p id="cost-cap-status">Blank turns the warning off. Applies to the next session; does not stop billing.</p>
+  <p id="metrics-cost-live">No live session.</p>
   <label><input id="metrics-transcript" type="checkbox"> Retain transcript tails for metrics export (off by default)</label><br>
   <label><input id="metrics-summary" type="checkbox"> Show end-of-session summary on glasses</label><br>
   <button id="metrics-json" type="button">Export JSON</button>
@@ -1216,6 +1236,25 @@ questionPanel.addEventListener('change', () => {
 })
 const metricsSummary = metricsPanel.querySelector<HTMLInputElement>('#metrics-summary')!
 const metricsTranscript = metricsPanel.querySelector<HTMLInputElement>('#metrics-transcript')!
+const metricsCostLive = metricsPanel.querySelector<HTMLElement>('#metrics-cost-live')!
+const costCapInput = metricsPanel.querySelector<HTMLInputElement>('#cost-cap')!
+const costCapStatus = metricsPanel.querySelector<HTMLElement>('#cost-cap-status')!
+const COST_CAP_SETTING = 'cue:cost-cap:v1'
+let costCap: number | null = null
+costCapInput.addEventListener('change', () => {
+  const cap = parseCostCap(costCapInput.value)
+  if (cap === null && costCapInput.value.trim() !== '') {
+    costCapInput.setAttribute('aria-invalid', 'true')
+    costCapStatus.textContent = 'Enter $0.0001 to $1000 (up to four decimals) or leave blank.'
+    return
+  }
+  costCapInput.removeAttribute('aria-invalid')
+  costCap = cap
+  costCapStatus.textContent = cap === null ? 'Warning off for the next session.' : 'Warning saved for the next session. Billing will continue.'
+  void even?.setStorage(COST_CAP_SETTING, cap?.toString() ?? '').then(success => {
+    if (!success) costCapStatus.textContent = 'Warning updated for this launch, but could not be saved.'
+  }).catch(() => { costCapStatus.textContent = 'Warning updated for this launch, but could not be saved.' })
+})
 const metricsStatus = metricsPanel.querySelector<HTMLElement>('#metrics-status')!
 const metricsOutput = metricsPanel.querySelector<HTMLTextAreaElement>('#metrics-output')!
 for (const format of ['json', 'csv'] as const) {
@@ -1382,6 +1421,10 @@ async function bootstrap(): Promise<void> {
       speakerLabels.checked = q.speakerLabels !== false
       othersOnly.checked = q.othersOnly === true
     } catch { /* Malformed settings fall back to balanced, local detection. */ }
+    try {
+      costCap = parseCostCap(await even.getStorage(COST_CAP_SETTING) || '')
+      costCapInput.value = costCap?.toString() ?? ''
+    } catch { /* No cost cap with unavailable storage. */ }
   }
 
   // Hydrate state.
