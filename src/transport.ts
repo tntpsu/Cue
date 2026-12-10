@@ -30,6 +30,7 @@ import {
 import type { SpeakerRole } from './audio-role'
 import type { RoleSpan } from './attribution'
 import { usageOf, type TokenUsage } from './rates'
+import type { AnswerDetail } from './detail'
 
 export interface TranscriptUtterance {
   speaker: number  // Deepgram-assigned speaker id (0, 1, 2, ...), numbered afresh in every chunk
@@ -66,6 +67,7 @@ export interface CueTransport {
     customPrompt?: string
     /** v0.4.2: rolling list of recent suggestions; worker adds a "don't repeat these" instruction to the LLM prompt. */
     recentSuggestions?: string[]
+    detail?: AnswerDetail
   }) => Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
   /** Diagnostic stats — used by the UI to show whether audio is flowing. */
   stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string; audioMs: number }
@@ -131,7 +133,7 @@ interface TransportBackend {
     | { ok: true; text: string; utterances: TranscriptUtterance[] }
     | { ok: false; status: number | null; error: string }
   >
-  suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[] }):
+  suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[]; detail?: AnswerDetail }):
     Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
 }
 
@@ -195,14 +197,17 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         .filter(u => u.text.length > 0)
       return { ok: true, text: (json.text ?? '').trim(), utterances }
     },
-    async suggest({ mode, transcript, customPrompt, recentSuggestions }) {
+    async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 12_000)
       try {
         const resp = await fetch(`${baseHttp}/suggest`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${bearerToken}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode, transcript, customPrompt, recentSuggestions }),
+          body: JSON.stringify({
+            mode, transcript, customPrompt: detail ? buildSystemPrompt({ mode, customPrompt, detail }) : customPrompt?.slice(0, 6000),
+            recentSuggestions: recentSuggestions?.slice(-12).map(s => s.slice(0, 240)),
+          }),
           signal: ctrl.signal,
           redirect: 'error',
         })
@@ -235,14 +240,14 @@ function directBackend(keys: DirectKeys): TransportBackend {
     async transcribe(chunk) {
       return transcribeDirect(chunk, keys.deepgramKey.trim(), fetch, AbortSignal.timeout(15_000))
     },
-    async suggest({ mode, transcript, customPrompt, recentSuggestions }) {
+    async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 12_000)
       try {
         const r = await suggestDirect({
           provider: keys.llmProvider,
           apiKey: keys.llmKey.trim(),
-          systemPrompt: buildSystemPrompt({ mode, customPrompt, recentSuggestions }),
+          systemPrompt: buildSystemPrompt({ mode, customPrompt, recentSuggestions, detail }),
           transcript,
           signal: ctrl.signal,
         })
@@ -436,9 +441,9 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
     stats() {
       return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError, audioMs }
     },
-    async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions }) {
+    async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       if (!ready) return { ok: false as const, error: notReadyMessage }
-      return backend.suggest({ mode, transcript, customPrompt, recentSuggestions })
+      return backend.suggest({ mode, transcript, customPrompt, recentSuggestions, detail })
     },
   }
 }

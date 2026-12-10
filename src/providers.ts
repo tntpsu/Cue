@@ -16,6 +16,7 @@
 
 import { MODES, type ModeId } from './modes'
 import { usageOf, type TokenUsage } from './rates'
+import { ANSWER_DETAIL, type AnswerDetail } from './detail'
 
 export type LlmProvider = 'anthropic' | 'openai'
 export type KeyKind = 'deepgram' | LlmProvider
@@ -157,17 +158,18 @@ export async function transcribeDirect(
 /** Same assembly the Worker does: custom prompt wins, else the mode's prompt
  *  from modes.ts (the Worker carried a shorter mirror of these), plus the
  *  "don't repeat these" note from the rolling suggestion list. */
-export function buildSystemPrompt(params: { mode: string; customPrompt?: string; recentSuggestions?: string[] }): string {
-  const custom = params.customPrompt?.trim()
+export function buildSystemPrompt(params: { mode: string; customPrompt?: string; recentSuggestions?: string[]; detail?: AnswerDetail }): string {
+  const custom = params.customPrompt?.trim().slice(0, 6000)
   const mode = MODES.find(m => m.id === (params.mode as ModeId)) ?? MODES.find(m => m.id === 'date')
   const base = custom || mode?.systemPrompt || ''
   const recent = mode?.dedupeSuggestions === false
     ? []
-    : (params.recentSuggestions ?? []).filter(s => typeof s === 'string' && s.trim()).slice(-12)
+    : (params.recentSuggestions ?? []).filter(s => typeof s === 'string' && s.trim()).slice(-12).map(s => s.slice(0, 240))
   const dedupe = recent.length > 0
     ? `\n\nDO NOT repeat any of these recent suggestions verbatim or near-verbatim — find a different angle:\n${recent.map(s => `- ${s}`).join('\n')}`
     : ''
-  return base + dedupe
+  const detail = params.detail ? `\n\nAnswer detail overrides earlier length or number-of-suggestions instructions: ${ANSWER_DETAIL[params.detail].instruction}` : ''
+  return base + dedupe + detail
 }
 
 /** "1. foo\n2. bar" → ["foo", "bar"]; tolerates preamble by keeping only

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.5
+
+- Choose Short, Medium or Detailed answer output in phone settings, or keep the existing coach defaults.
+
 ## 0.8.4
 
 - Use Question detection on the phone to enable question-only answers, adjust sensitivity, or opt into paid borderline classification.
