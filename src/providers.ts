@@ -121,10 +121,12 @@ export async function transcribeDirect(
   deepgramKey: string,
   fetchImpl: FetchLike = fetch,
   signal?: AbortSignal,
+  diarize = true,
 ): Promise<TranscribeResult> {
   try {
     const body = new Blob([toArrayBuffer(wavWrap(pcm))], { type: 'audio/wav' })
-    const resp = await fetchImpl(DEEPGRAM_LISTEN_URL, {
+    const url = diarize ? DEEPGRAM_LISTEN_URL : DEEPGRAM_LISTEN_URL.replace('&diarize=true', '')
+    const resp = await fetchImpl(url, {
       method: 'POST',
       headers: { Authorization: `Token ${deepgramKey}`, 'Content-Type': 'audio/wav' },
       body,

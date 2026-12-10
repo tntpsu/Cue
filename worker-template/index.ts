@@ -105,7 +105,8 @@ async function handleTranscribe(request: Request, env: Env): Promise<Response> {
     return jsonResponse(200, { ok: true, text: '' })
   }
   const wav = wavWrap(pcm)
-  const dgRes = await fetch(DEEPGRAM_HTTP, {
+  const diarize = new URL(request.url).searchParams.get('diarize') !== '0'
+  const dgRes = await fetch(diarize ? DEEPGRAM_HTTP : DEEPGRAM_HTTP.replace('&diarize=true', ''), {
     method: 'POST',
     headers: {
       Authorization: `Token ${env.DEEPGRAM_API_KEY}`,
@@ -136,7 +137,7 @@ async function handleTranscribe(request: Request, env: Env): Promise<Response> {
       end: typeof u.end === 'number' ? u.end : undefined,
     }))
     .filter(u => u.text.length > 0)
-  return jsonResponse(200, { ok: true, text, utterances })
+  return jsonResponse(200, { ok: true, text, utterances, diarized: diarize })
 }
 
 function corsHeaders(): Record<string, string> {

@@ -70,6 +70,16 @@ export function attribute(
   return { wearer: mix.self / tagged >= cfg.selfShare, mix }
 }
 
+export function confirmedOther(
+  utt: TimedUtterance,
+  spans: readonly RoleSpan[],
+  cfg: AttributionConfig = DEFAULT_ATTRIBUTION,
+): boolean {
+  if (typeof utt.startMs !== 'number' || typeof utt.endMs !== 'number' || utt.endMs <= utt.startMs) return false
+  const mix = mixOver(spans, utt.startMs, utt.endMs)
+  return mix.other >= cfg.minTaggedMs && mix.other / (utt.endMs - utt.startMs) >= cfg.selfShare
+}
+
 // Overlay counters: how many utterances each verdict got this session.
 export interface AttributionStats {
   you: number
