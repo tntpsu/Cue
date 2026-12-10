@@ -86,6 +86,13 @@ const MIC_TICK_MS = 1_000
 let idleAutoPauseMs = DEFAULT_IDLE_AUTO_PAUSE_MIN * 60_000
 
 let transport: CueTransport | null = null
+let sessionTransport: CueTransport | null = null
+let sessionId = 0
+let micTransition = false
+let transcriptRevision = 0
+let attemptedRevision = 0
+let lastAudioAt = 0
+let audioFramesSeen = 0
 let isRealMode = false // true when transport.ready (provider keys or Worker configured)
 // v0.5.0: provider keys from phone settings. Hydrated at bootstrap; the
 // transport is rebuilt from these + the Worker fields whenever either changes.
@@ -634,12 +641,14 @@ function renderGlasses(): string {
   return lines.join('\n')
 }
 
-async function paint(): Promise<void> {
+async function paint(force = false): Promise<void> {
   if (!even) return
   const tag = !agreedToPrivacy ? 'gate' : !micOn ? 'idle' : proactiveActive ? 'proactive' : 'live'
   // eslint-disable-next-line no-console
   console.log(`[cue:state] mode=${currentMode} mic=${micOn ? 'on' : 'off'} stage=${tag} suggestions=${suggestions.length}`)
-  await even.render(renderGlasses())
+  void even.render(renderGlasses(), force).catch(() => {
+    status.textContent = 'Display unavailable. Reopen Cue if it does not recover.'
+  })
 }
 
 // --- mock-mode driver ---
@@ -685,13 +694,26 @@ async function showProactiveTopics(): Promise<void> {
 // --- input handlers ---
 
 async function toggleMic(): Promise<void> {
-  if (!agreedToPrivacy) return
-  micOn = !micOn
-  suggestions = []
-  lastTranscript = ''
-  liveTranscript = ''
-  proactiveActive = false
-  if (micOn) {
+  if (!agreedToPrivacy || micTransition) return
+  micTransition = true
+  try {
+    if (micOn) {
+      await stopSession()
+      return
+    }
+    sessionId += 1
+    micOn = true
+    suggestions = []
+    lastTranscript = ''
+    liveTranscript = ''
+    conversation.length = 0
+    recentSuggestionsRing.length = 0
+    proactiveActive = false
+    consecutiveChunkFailures = 0
+    transportAlert = null
+    transcriptRevision = 0
+    attemptedRevision = 0
+    suggestionInFlight = false
     // User re-engaged after auto-pause — clear the stale notice.
     autoPausedReason = ''
     lastTranscriptAt = Date.now()
@@ -702,30 +724,36 @@ async function toggleMic(): Promise<void> {
     sessionSuggestionCount = 0
     // Reset the LLM transcript window so the new session starts fresh
     liveTranscript = ''
-    if (isRealMode && transport && even) {
-      await startRealSession()
+    if (transport?.ready && even) {
+      sessionTransport = transport
+      await startRealSession(sessionTransport)
     } else {
       resetMock()
       startMockTimer()
     }
-    startMicTick()
-  } else {
-    stopMockTimer()
-    stopMicTick()
-    if (transport) await transport.endMicSession()
-    if (even) await even.stopMic()
-    // v0.4.3: persist the session record (only if we accumulated something —
-    // skip empty sessions where the user toggled mic on/off in <1s).
-    if (sessionStartedAt > 0 && liveTranscript.trim().length > 0) {
-      void appendSessionRecord({
-        startedAt: sessionStartedAt,
-        endedAt: Date.now(),
-        mode: currentMode,
-        transcript: liveTranscript,
-        suggestionCount: sessionSuggestionCount,
-      }).then(() => renderSessionHistory())
-    }
+    if (micOn) startMicTick()
+  } finally {
+    micTransition = false
+    await paint()
   }
+}
+
+async function stopSession(): Promise<void> {
+  micOn = false
+  sessionId += 1
+  stopMockTimer()
+  stopMicTick()
+  const active = sessionTransport
+  if (active) await Promise.all([even?.stopMic(), active.endMicSession()])
+  sessionTransport = null
+  if (sessionStartedAt > 0 && liveTranscript.trim()) {
+    await appendSessionRecord({
+      startedAt: sessionStartedAt, endedAt: Date.now(), mode: currentMode,
+      transcript: liveTranscript, suggestionCount: sessionSuggestionCount,
+    })
+    await renderSessionHistory()
+  }
+  sessionStartedAt = 0
   await paint()
 }
 
@@ -744,6 +772,17 @@ function stopMicTick(): void {
 async function micTick(): Promise<void> {
   if (!micOn) return
   const now = Date.now()
+  if (sessionTransport && even) {
+    const frames = even.getAudioStats().frames
+    if (frames !== audioFramesSeen) {
+      audioFramesSeen = frames
+      lastAudioAt = now
+    } else if (now - lastAudioAt > 12_000) {
+      autoPausedReason = 'Mic interrupted. Tap to restart.'
+      await toggleMic()
+      return
+    }
+  }
   // Idle auto-pause: no non-empty transcript for idleAutoPauseMs.
   // 0 disables — user can opt out via phone settings.
   if (idleAutoPauseMs > 0 && now - lastTranscriptAt > idleAutoPauseMs) {
@@ -763,8 +802,8 @@ async function micTick(): Promise<void> {
 
 // --- real (Worker-backed) session ---
 
-async function startRealSession(): Promise<void> {
-  if (!transport || !even) return
+async function startRealSession(active: CueTransport): Promise<void> {
+  if (!even) return
   liveTranscript = ''
   lastSuggestionAt = 0
   attributionStats = emptyAttributionStats()
@@ -773,23 +812,25 @@ async function startRealSession(): Promise<void> {
   // startMicSession throws on worker-unreachable / probe-failed; per-chunk
   // network blips during the session come back via the onError callback.
   try {
-    await transport.startMicSession(onTranscriptFrame, msg => {
+    await active.startMicSession(onTranscriptFrame, msg => {
+      if (!micOn) return
       // Per-chunk transport error mid-session. Don't kill the session — the
       // next chunk still has a chance — but do NOT let it fail silently.
       // eslint-disable-next-line no-console
       console.warn('[cue] transcribe error:', msg)
       consecutiveChunkFailures += 1
-      if (consecutiveChunkFailures >= CHUNK_FAIL_ALERT_AT) {
+      if (consecutiveChunkFailures >= CHUNK_FAIL_ALERT_AT || /HTTP (401|403|429)\b/.test(msg)) {
         transportAlert = shortTransportAlert(msg)
         if (status) {
           status.style.color = '#c00'
           status.textContent = `Transcription failing — ${msg}`
         }
-        void even?.render(renderGlasses())
+        void paint()
       }
     })
   } catch {
     micOn = false
+    sessionTransport = null
     status.textContent = 'Worker unavailable. Check phone setup.'
     status.style.color = '#c00'
     setGlassesNotice('Worker unavailable. Check phone setup.', 6000)
@@ -799,17 +840,16 @@ async function startRealSession(): Promise<void> {
   // Ask the SDK to start the mic. PCM frames flow into transport via
   // sendAudioFrame; transport buffers and POSTs every CHUNK_MS.
   const ok = await even.startMic((frame, role) => {
-    transport?.sendAudioFrame(frame, role)
+    if (micOn) active.sendAudioFrame(frame, role)
   }, { dropSelf: dropSelfAudio })
   if (!ok) {
-    lastTranscript = '(mic permission denied)'
-    isRealMode = false
-    await transport.endMicSession()
-    resetMock()
-    startMockTimer()
+    await stopSession()
+    setGlassesNotice('Mic unavailable. Check permissions.', 6000)
     await paint()
     return
   }
+  lastAudioAt = Date.now()
+  audioFramesSeen = 0
   lastTranscript = '(listening — say something)'
   await paint()
 }
@@ -881,6 +921,7 @@ function onTranscriptFrame(e: TranscriptEvent): void {
       liveTranscript = trimToSentences(`${liveTranscript} ${otherLines}`, TRANSCRIPT_WINDOW_CHARS)
       lastChunkText = otherLines
       lastChunkAt = Date.now()
+      transcriptRevision += 1
     }
     // Idle auto-pause is "any speech," not "other-only" — we don't want
     // a wearer-only chunk to be considered idle.
@@ -894,7 +935,10 @@ function onTranscriptFrame(e: TranscriptEvent): void {
 }
 
 async function maybeRequestSuggestions(): Promise<void> {
-  if (!transport || !isRealMode) return
+  const active = sessionTransport
+  if (!active || !micOn || attemptedRevision === transcriptRevision) return
+  const owner = sessionId
+  const mode = currentMode
   const fire = shouldRequestSuggestion(
     {
       lastChunkText,
@@ -906,13 +950,15 @@ async function maybeRequestSuggestions(): Promise<void> {
     Date.now(),
   )
   if (!fire) return
+  attemptedRevision = transcriptRevision
   suggestionInFlight = true
   lastSuggestionAt = Date.now()
   sessionSuggestionCount += 1
   try {
-    const customPrompt = currentMode === 'custom' ? await getCustomPrompt() : undefined
-    const result = await transport.requestSuggestions({
-      mode: currentMode,
+    const customPrompt = mode === 'custom' ? await getCustomPrompt() : undefined
+    if (owner !== sessionId || mode !== currentMode) return
+    const result = await active.requestSuggestions({
+      mode,
       transcript: liveTranscript,
       customPrompt,
       // v0.4.2: send recent suggestions so worker can dedupe — no LLM
@@ -920,6 +966,7 @@ async function maybeRequestSuggestions(): Promise<void> {
       // repeated question deserves the same answer.
       recentSuggestions: modeById(currentMode).dedupeSuggestions ? recentSuggestionsRing.slice() : [],
     })
+    if (owner !== sessionId || mode !== currentMode) return
     if (result.ok) {
       suggestions = result.suggestions
       // Track the new suggestions for next-call dedupe.
@@ -933,8 +980,13 @@ async function maybeRequestSuggestions(): Promise<void> {
       suggestions = [`(LLM error: ${result.error.slice(0, 40)})`]
     }
     await paint()
+  } catch {
+    if (owner === sessionId && mode === currentMode) {
+      suggestions = ['Answer unavailable. Try again.']
+      void paint()
+    }
   } finally {
-    suggestionInFlight = false
+    if (owner === sessionId) suggestionInFlight = false
   }
 }
 
@@ -978,6 +1030,7 @@ function onTap(_src: InputSource): void {
 }
 
 function onDoubleTap(source: InputSource): void {
+  if (micTransition) return
   if (!agreedToPrivacy) {
     if (even) void even.exitApp()
     return
@@ -993,10 +1046,11 @@ function onDoubleTap(source: InputSource): void {
     return
   }
   if (even) {
-    micOn = false
-    stopMockTimer()
-    stopMicTick()
-    void even.exitApp()
+    const runtime = even
+    micTransition = true
+    void stopSession().then(() => runtime.exitApp()).catch(() => {
+      setGlassesNotice('Could not exit Cue.', 4000)
+    }).finally(() => { micTransition = false })
   }
 }
 
@@ -1225,7 +1279,7 @@ async function bootstrap(): Promise<void> {
   even.onTap(onTap)
   even.onSwipe(onSwipe)
   even.onDoubleTap(onDoubleTap)
-  even.onForeground(() => { void paint() })
+  even.onForeground(() => { void paint(true) })
   even.onMenuSelect(onMenuSelect)
 
   // One-shot battery read so the idle screen shows the glyph before the
@@ -1239,4 +1293,5 @@ async function bootstrap(): Promise<void> {
 void bootstrap().catch(err => {
   // eslint-disable-next-line no-console
   console.error('[cue] bootstrap threw:', err?.message ?? err, err?.stack)
+  status.textContent = 'Cue could not connect. Open Even in the foreground and reopen Cue.'
 })

@@ -12,7 +12,7 @@ it('requires authentication and answers the two Even AI protocol routes', async 
     expect((await fetch(url + '/models')).status).toBe(401)
     expect(await (await fetch(url + '/models', { headers })).json()).toMatchObject({ object: 'list', data: [{ id: 'cue-spike' }] })
     const result = await fetch(url + '/chat/completions', {
-      method: 'POST', headers, body: JSON.stringify({ messages: [{ role: 'user', content: 'What do I say next?' }] }),
+      method: 'POST', headers, body: JSON.stringify({ model: 'openclaw', messages: [{ role: 'user', content: 'What do I say next?' }] }),
     })
     expect(result.status).toBe(200)
     expect((await result.json()).choices[0].message.content).toMatch(/^Cue test:/)

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2
+
+- Isolate capture and answers by session, stop capture before exiting, and stop repeated paid calls during silence.
+- Bound pending PCM and coalesce display writes. Retry unacknowledged text, and show a restart hint when mic frames stop.
+- Keep SDK exactly 0.0.16. No network origin changes.
+
 ## 0.8.1
 
 - Validate BYOK connections with synthetic inputs before saving. Show setup and connection errors on glasses and avoid logging provider response bodies or credentials.

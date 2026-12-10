@@ -17,6 +17,28 @@ afterEach(() => {
 })
 
 describe('createTransport', () => {
+  it('drains the bounded tail after an active transcription without overlapping calls', async () => {
+    let resolveFirst!: (r: Response) => void
+    const reply = () => Response.json({ ok: true, text: 'test' })
+    const batches: number[] = []
+    globalThis.fetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/healthz')) return new Response('ok')
+      batches.push((init?.body as Blob).size)
+      return batches.length === 1 ? new Promise<Response>(resolve => { resolveFirst = resolve }) : reply()
+    })
+    const t = createTransport('https://cue.example.workers.dev', 'secret')
+    const caption = vi.fn()
+    await t.startMicSession(caption, vi.fn())
+    t.sendAudioFrame(new Uint8Array(80_000))
+    await Promise.resolve()
+    t.sendAudioFrame(new Uint8Array(200_000))
+    const end = t.endMicSession()
+    expect(batches).toEqual([80_000])
+    resolveFirst(reply())
+    await end
+    expect(batches).toEqual([80_000, 160_000])
+    expect(caption).toHaveBeenCalledTimes(2)
+  })
   it('reports not-ready when URL or token missing', () => {
     expect(createTransport('', '').ready).toBe(false)
     expect(createTransport('https://x.workers.dev', '').ready).toBe(false)

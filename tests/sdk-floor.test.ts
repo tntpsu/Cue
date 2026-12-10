@@ -14,5 +14,8 @@ describe('Even Hub SDK floor', () => {
 
   it('package.json pins the SDK at or above 0.0.16', () => { expect(compare(declared, MIN_SDK)).toBeGreaterThanOrEqual(0) })
   it('installed SDK matches the pin', () => { expect(installed).toEqual(declared) })
+  it('keeps the declared dependency pinned exactly to 0.0.16', () => {
+    expect(read('package.json').dependencies['@evenrealities/even_hub_sdk']).toBe('0.0.16')
+  })
   it('app.json min_sdk_version matches the installed SDK', () => { expect(manifest).toEqual(installed) })
 })

@@ -115,6 +115,7 @@ const BYTES_PER_MS = BYTES_PER_SECOND / 1000
 const CHUNK_MS = 2500
 const CHUNK_BYTES = Math.round((BYTES_PER_SECOND * CHUNK_MS) / 1000)
 const MIN_CHUNK_BYTES = Math.round(BYTES_PER_SECOND * 0.5) // 500ms — below this, skip the call
+const MAX_PENDING_BYTES = CHUNK_BYTES * 2
 
 /** What differs between the Worker and direct paths. Errors are returned, not
  *  thrown, so the shared flush treats both identically. */
@@ -275,12 +276,16 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
 
   let onTranscriptCb: ((e: TranscriptEvent) => void) | null = null
   let onErrorCb: ((msg: string) => void) | null = null
-  let pending = new Uint8Array(0)
+  const pending = new Uint8Array(MAX_PENDING_BYTES)
+  let pendingBytes = 0
   // Speaker-role tag per stretch of `pending`, in ms from its start.
   // Consecutive same-role frames extend one span, so a 2.5 s chunk is
   // usually one to three entries.
   let pendingSpans: RoleSpan[] = []
-  let inFlight = false
+  let inFlight: Promise<void> | undefined
+  let stopping: Promise<void> | undefined
+  let retryAt = 0
+  let consecutiveFailures = 0
   let active = false
   // Diagnostic counters — surface via stats() so the UI can show whether
   // audio is flowing (most common silent failure mode: SDK starts mic but
@@ -301,19 +306,23 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
     // post-session flush is a silent no-op (caught while writing
     // v0.4.0 utterance tests; previously the trailing 5-30s of a
     // session was being dropped on the floor).
-    if ((!active && !force) || inFlight || pending.byteLength < MIN_CHUNK_BYTES) return
-    inFlight = true
+    if ((!active && !force) || pendingBytes < MIN_CHUNK_BYTES || Date.now() < retryAt) return
     chunksFlushed += 1
-    const chunk = pending
+    const chunk = pending.slice(0, pendingBytes)
     const roles = pendingSpans
     const chunkMs = chunk.byteLength / BYTES_PER_MS
-    pending = new Uint8Array(0)
+    pendingBytes = 0
     pendingSpans = []
     const url = backend.transcribeUrl
     const startedAt = Date.now()
     try {
       const result = await backend.transcribe(chunk)
       if (!result.ok) {
+        if (result.status === 429 || result.status === null || result.status >= 500) {
+          retryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, ++consecutiveFailures))
+          pendingBytes = 0
+          pendingSpans = []
+        }
         lastError = result.status === null
           ? `network: ${result.error.slice(0, 70)}`
           : `HTTP ${result.status} ${result.error.slice(0, 60)}`
@@ -328,6 +337,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
         return
       }
       chunksOk += 1
+      consecutiveFailures = 0
       lastError = '' // success — clear stale error
       logSink?.({
         ts: startedAt, url, method: 'POST',
@@ -346,9 +356,13 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
         error: 'Network failure: transcription failed', bytes: chunk.byteLength,
       })
       onErrorCb?.('Transcription network error. Check connection.')
-    } finally {
-      inFlight = false
     }
+  }
+
+  function scheduleFlush(force = false): Promise<void> {
+    if (inFlight) return inFlight
+    inFlight = Promise.resolve().then(() => flush(force)).finally(() => { inFlight = undefined })
+    return inFlight
   }
 
   return {
@@ -357,42 +371,53 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       if (!ready) {
         throw new Error(notReadyMessage)
       }
+      if (stopping) await stopping
       await backend.probe()
       onTranscriptCb = onTranscript
       onErrorCb = onError
-      pending = new Uint8Array(0)
+      pendingBytes = 0
       pendingSpans = []
-      inFlight = false
+      retryAt = 0
+      consecutiveFailures = 0
       active = true
     },
     sendAudioFrame(frame, role = 'unknown') {
       if (!active) return
       framesReceived += 1
       bytesReceived += frame.byteLength
-      const startMs = pending.byteLength / BYTES_PER_MS
-      const endMs = startMs + frame.byteLength / BYTES_PER_MS
+      if (Date.now() < retryAt || !frame.byteLength) return
+      const count = Math.min(MAX_PENDING_BYTES - pendingBytes, frame.byteLength)
+      if (!count) return
+      const startMs = pendingBytes / BYTES_PER_MS
+      const endMs = startMs + count / BYTES_PER_MS
       const lastSpan = pendingSpans[pendingSpans.length - 1]
       if (lastSpan && lastSpan.role === role) lastSpan.endMs = endMs
       else pendingSpans.push({ startMs, endMs, role })
       // Accumulate. Each incoming frame is small (~10-40ms typically); we
       // append until we hit CHUNK_BYTES, then trigger an async flush.
-      const merged = new Uint8Array(pending.byteLength + frame.byteLength)
-      merged.set(pending, 0)
-      merged.set(frame, pending.byteLength)
-      pending = merged
-      if (pending.byteLength >= CHUNK_BYTES) {
-        void flush()
-      }
+      pending.set(frame.subarray(0, count), pendingBytes)
+      pendingBytes += count
+      if (pendingBytes >= CHUNK_BYTES) void scheduleFlush()
     },
     async endMicSession() {
       // Final flush for the trailing partial chunk so a quick utterance
       // ending mid-buffer isn't dropped. `force` is required because the
       // active-flag check would otherwise skip the trailing send (set
       // active=false BEFORE awaiting so no new sendAudioFrame races in).
+      if (stopping) return stopping
+      stopping = (async () => {
+        // The already scheduled flush must be allowed to claim its chunk.
+        await inFlight
+        await scheduleFlush(true)
+      })().finally(() => {
+        pendingBytes = 0
+        pendingSpans = []
+        onTranscriptCb = null
+        onErrorCb = null
+        stopping = undefined
+      })
       active = false
-      await flush(true)
-      onTranscriptCb = null
-      onErrorCb = null
+      return stopping
     },
     stats() {
       return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError }

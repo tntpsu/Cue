@@ -192,11 +192,11 @@ export function appendTurn(
 ): ConversationTurn[] {
   if (text.trim().length === 0) return buffer
   const last = buffer[buffer.length - 1]
-  if (last && last.speaker === speaker && last.wearer === wearer) {
-    last.text = `${last.text} ${text}`.trim()
+  if (last && now - last.ts <= cfg.scrollbackMs && last.speaker === speaker && last.wearer === wearer) {
+    last.text = trimToSentences(`${last.text} ${text}`, 500)
     last.ts = now
   } else {
-    buffer.push({ speaker, text: text.trim(), ts: now, wearer })
+    buffer.push({ speaker, text: trimToSentences(text, 500), ts: now, wearer })
   }
   return pruneTurns(buffer, now, cfg)
 }
