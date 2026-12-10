@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   attribute,
+  confirmedOther,
   emptyAttributionStats,
   mixOver,
   summarizeAttribution,
@@ -91,5 +92,16 @@ describe('attribution stats', () => {
     expect(stats).toEqual({ you: 1, other: 2, untagged: 1 })
     expect(summarizeAttribution(stats)).toBe('you=1 other=2 untagged=1')
     expect(summarizeAttribution(emptyAttributionStats())).toBe('you=0 other=0 untagged=0')
+  })
+})
+
+describe('confirmedOther', () => {
+  it('requires timing and other speech over most of the whole utterance', () => {
+    expect(confirmedOther({ startMs: 1200, endMs: 2400 }, spans)).toBe(true)
+    expect(confirmedOther({ startMs: 0, endMs: 900 }, spans)).toBe(false)
+    expect(confirmedOther({ startMs: 1200, endMs: 1400 }, spans)).toBe(false)
+    expect(confirmedOther({ startMs: 1200, endMs: 4000 }, spans)).toBe(false)
+    expect(confirmedOther({}, spans)).toBe(false)
+    expect(confirmedOther({ startMs: 0, endMs: 900 }, [])).toBe(false)
   })
 })

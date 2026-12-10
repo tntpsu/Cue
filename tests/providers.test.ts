@@ -84,6 +84,13 @@ describe('transcribeDirect', () => {
     expect(down).toMatchObject({ ok: false, status: null })
     expect((down as { error: string }).error).toMatch(/network failure\. Check connection/)
   })
+  it('can leave diarization off while retaining timed utterances', async () => {
+    const { f, calls } = mockFetch(() => jsonResponse(200, {}))
+    await transcribeDirect(new Uint8Array(3200), 'test', f, undefined, false)
+    const params = new URL(calls[0]!.url).searchParams
+    expect(params.has('diarize')).toBe(false)
+    expect(params.get('utterances')).toBe('true')
+  })
 })
 
 describe('buildSystemPrompt', () => {

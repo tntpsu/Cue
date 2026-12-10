@@ -163,6 +163,7 @@ export interface ConversationTurn {
   // Decided per utterance from the Even speaker tag when available, else
   // from the phone-side speaker picker (see main.ts onTranscriptFrame).
   wearer: boolean
+  label?: string | null
 }
 
 export interface ConversationConfig {
@@ -189,14 +190,15 @@ export function appendTurn(
   now: number,
   wearer = false,
   cfg: ConversationConfig = DEFAULT_CONVERSATION,
+  label?: string | null,
 ): ConversationTurn[] {
   if (text.trim().length === 0) return buffer
   const last = buffer[buffer.length - 1]
-  if (last && now - last.ts <= cfg.scrollbackMs && last.speaker === speaker && last.wearer === wearer) {
+  if (last && label === undefined && last.label === undefined && now - last.ts <= cfg.scrollbackMs && last.speaker === speaker && last.wearer === wearer) {
     last.text = trimToSentences(`${last.text} ${text}`, 500)
     last.ts = now
   } else {
-    buffer.push({ speaker, text: trimToSentences(text, 500), ts: now, wearer })
+    buffer.push({ speaker, text: trimToSentences(text, 500), ts: now, wearer, ...(label === undefined ? {} : { label }) })
   }
   return pruneTurns(buffer, now, cfg)
 }

@@ -122,7 +122,7 @@ function installFakeFetch(opts: FakeFetchOpts): void {
       opts.calls?.push({ url, method })
       return new Response('ok', { status: 200 })
     }
-    if (url.endsWith('/transcribe')) {
+    if (new URL(url).pathname === '/transcribe') {
       const body = init?.body as Blob | undefined
       const bytes = body ? body.size : 0
       opts.calls?.push({ url, method, bytes })
@@ -267,8 +267,8 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     // Wait long enough for fetch + onTranscript + paint to settle.
     await new Promise(r => setTimeout(r, 80))
     const out = fake.lastRender()
-    expect(out).toMatch(/\[A\] how was your day/)
-    expect(out).toMatch(/\[B\] pretty good/)
+    expect(out).toMatch(/\[S1\] how was your day/)
+    expect(out).toMatch(/\[S2\] pretty good/)
   })
 
   // Frames pumped without a role are untagged, as on the phone mic, so the
@@ -297,8 +297,8 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     await new Promise(r => setTimeout(r, 200))
 
     const out = fake.lastRender()
-    expect(out).toMatch(/\[A \(you\)\] I had a long day/)
-    expect(out).toMatch(/\[B\] tell me about the meeting/)
+    expect(out).toMatch(/\[S1 \(you\)\] I had a long day/)
+    expect(out).toMatch(/\[S2\] tell me about the meeting/)
 
     // /suggest payload's transcript field must NOT contain wearer's text.
     const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
@@ -364,8 +364,8 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     await new Promise(r => setTimeout(r, 200))
 
     const out = fake.lastRender()
-    expect(out).toMatch(/\[A \(you\)\] I had a long day/)
-    expect(out).toMatch(/\[B\] tell me about the meeting/)
+    expect(out).toMatch(/\[S1 \(you\)\] I had a long day/)
+    expect(out).toMatch(/\[S2\] tell me about the meeting/)
     const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
     expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
     const transcript = (suggestCalls[suggestCalls.length - 1]!.body as { transcript: string }).transcript
@@ -398,8 +398,8 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     await new Promise(r => setTimeout(r, 200))
 
     const out = fake.lastRender()
-    expect(out).toMatch(/\[A\] how was the meeting/)
-    expect(out).toMatch(/\[A \(you\)\] it ran long again/)
+    expect(out).toMatch(/\[S1\] how was the meeting/)
+    expect(out).toMatch(/\[S1 \(you\)\] it ran long again/)
     const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
     expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
     const transcript = (suggestCalls[suggestCalls.length - 1]!.body as { transcript: string }).transcript
@@ -425,11 +425,40 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     fake.pumpFrames(10, 10_000, 'self')
     await new Promise(r => setTimeout(r, 200))
 
-    expect(fake.lastRender()).toMatch(/\[A\] I had a long day today/)
+    expect(fake.lastRender()).toMatch(/\[S1\] I had a long day today/)
     const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
     expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
     const transcript = (suggestCalls[suggestCalls.length - 1]!.body as { transcript: string }).transcript
     expect(transcript).toMatch(/I had a long day today/)
+  })
+
+  it('answers only timed other-speaker questions even with Deepgram labels off', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      utterancesQueue: [
+        [{ speaker: 0, text: 'Did I answer?', start: 0.1, end: 2.3 }],
+        [{ speaker: 0, text: 'Is this untagged?', start: 0.1, end: 2.3 }],
+        [{ speaker: 0, text: 'What time is the meeting?', start: 0.1, end: 2.3 }],
+      ],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+      'cue:wearer-speaker-id:v1': '0',
+      'cue:questions:v1': JSON.stringify({ othersOnly: true, speakerLabels: false }),
+    })
+    fake.invokeTap('glasses')
+    await vi.waitFor(() => expect(fake.micActive()).toBe(true))
+    for (const [index, role] of ['self', 'unknown', 'other'].entries()) {
+      fake.pumpFrames(8, 10_000, role)
+      await vi.waitFor(() => expect(calls!.filter(c => c.url.endsWith('/transcribe?diarize=0'))).toHaveLength(index + 1))
+    }
+    await vi.waitFor(() => expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(1))
+    expect(calls!.find(c => c.url.endsWith('/suggest'))?.body).toMatchObject({ transcript: 'What time is the meeting?' })
+    expect(fake.lastRender()).toContain('[OTHER] What time is the meeting?')
+    expect(fake.lastRender()).not.toContain('[S1]')
   })
 
   it('calibrate-me anchors wearer to first detected speaker', async () => {
@@ -453,7 +482,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     await new Promise(r => setTimeout(r, 100))
 
     // Speaker B's line should now be marked "(you)".
-    expect(fake.lastRender()).toMatch(/\[B \(you\)\] this is me speaking/)
+    expect(fake.lastRender()).toMatch(/\[S2 \(you\)\] this is me speaking/)
     // And the wearer-speaker-id should have been persisted.
     expect(await fake.runtime.getStorage('cue:wearer-speaker-id:v1')).toBe('1')
   })

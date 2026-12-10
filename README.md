@@ -4,9 +4,18 @@
 
 A multi-mode conversation coach for Even Realities G2 smart glasses. Listens to the conversation, surfaces 2-3 suggested responses on the display in real time. Pick a mode (Date / Argue calm / Sales close / Sting / Listen well / Interview / Trivia / Custom) to shape the suggestions. The app never speaks for you — it offers cues you say in your own voice.
 
-## Status: v0.8.5 (answer detail)
+## Status: v0.8.6 (speaker labels)
+
+Add optional S1/S2 captions and a confirmed-other-speaker question filter; compare caption latency with labels on and off using the field checklist.
 
 Choose Short, Medium or Detailed answer output in phone settings, or keep the existing coach defaults.
+
+Deepgram speaker labels (S1, S2) can be turned off for the next session.
+Labels reset each audio batch and do not identify people. **Only answer
+questions from confirmed other speakers** uses timed G2 audio tags instead
+of those labels and skips untagged speech (including phone fallback).
+Redeploy the Worker template before relying on the labels-off setting;
+older Workers may still request and charge for diarization.
 
 Use Question detection on the phone to enable question-only answers, adjust sensitivity, or opt into paid borderline classification.
 

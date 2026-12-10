@@ -58,7 +58,7 @@ export interface TranscriptEvent {
 
 export interface CueTransport {
   ready: boolean
-  startMicSession: (onTranscript: (e: TranscriptEvent) => void, onError: (msg: string) => void) => Promise<void>
+  startMicSession: (onTranscript: (e: TranscriptEvent) => void, onError: (msg: string) => void, diarize?: boolean) => Promise<void>
   sendAudioFrame: (frame: Uint8Array, role?: SpeakerRole) => void
   endMicSession: () => Promise<void>
   requestSuggestions: (params: {
@@ -70,7 +70,7 @@ export interface CueTransport {
     detail?: AnswerDetail
   }) => Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
   /** Diagnostic stats — used by the UI to show whether audio is flowing. */
-  stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string; audioMs: number }
+  stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string; audioMs: number; diarizedMs: number }
 }
 
 // Per-fetch debug log entry — captured for every /transcribe and /suggest
@@ -129,8 +129,8 @@ interface TransportBackend {
   transcribeUrl: string
   /** Reachability check before a session; throws with a user-readable message. */
   probe(): Promise<void>
-  transcribe(chunk: Uint8Array): Promise<
-    | { ok: true; text: string; utterances: TranscriptUtterance[] }
+  transcribe(chunk: Uint8Array, diarize: boolean): Promise<
+    | { ok: true; text: string; utterances: TranscriptUtterance[]; diarized?: boolean }
     | { ok: false; status: number | null; error: string }
   >
   suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[]; detail?: AnswerDetail }):
@@ -164,12 +164,12 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         throw new Error('Worker unreachable. Check connection and setup.')
       }
     },
-    async transcribe(chunk) {
+    async transcribe(chunk, diarize) {
       // Body as Blob, not raw ArrayBuffer — WKWebView's fetch handles
       // Blobs more consistently across iOS versions, especially with
       // CORS preflight where some implementations refuse raw binary.
       const body = new Blob([toArrayBuffer(chunk)], { type: 'application/octet-stream' })
-      const resp = await fetch(`${baseHttp}/transcribe`, {
+      const resp = await fetch(`${baseHttp}/transcribe${diarize ? '' : '?diarize=0'}`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${bearerToken}` },
         body,
@@ -184,6 +184,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         ok: boolean
         text?: string
         error?: string
+        diarized?: boolean
         utterances?: Array<{ speaker?: number; text?: string; confidence?: number; start?: number; end?: number }>
       }
       if (!json.ok) return { ok: false, status: resp.status, error: 'Worker transcription failed.' }
@@ -195,7 +196,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           ...secondsToMs(u.start, u.end),
         }))
         .filter(u => u.text.length > 0)
-      return { ok: true, text: (json.text ?? '').trim(), utterances }
+      return { ok: true, text: (json.text ?? '').trim(), utterances, diarized: json.diarized !== false }
     },
     async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       const ctrl = new AbortController()
@@ -237,8 +238,8 @@ function directBackend(keys: DirectKeys): TransportBackend {
       // No health endpoint to hit without spending a request; the first chunk
       // surfaces a bad key with a provider-specific message instead.
     },
-    async transcribe(chunk) {
-      return transcribeDirect(chunk, keys.deepgramKey.trim(), fetch, AbortSignal.timeout(15_000))
+    async transcribe(chunk, diarize) {
+      return transcribeDirect(chunk, keys.deepgramKey.trim(), fetch, AbortSignal.timeout(15_000), diarize)
     },
     async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       const ctrl = new AbortController()
@@ -308,6 +309,8 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
   let chunksFlushed = 0
   let chunksOk = 0
   let audioMs = 0
+  let diarizedMs = 0
+  let diarize = true
   let lastError = ''
 
   // POST one accumulated chunk to the worker. We never block the audio
@@ -327,12 +330,14 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
     const chunkMs = chunk.byteLength / BYTES_PER_MS
     const capturedAt = pendingSince
     audioMs += chunkMs
+    if (diarize) diarizedMs += chunkMs
     pendingBytes = 0
     pendingSpans = []
     const url = backend.transcribeUrl
     const startedAt = Date.now()
     try {
-      const result = await backend.transcribe(chunk)
+      const result = await backend.transcribe(chunk, diarize)
+      if (result.ok && !diarize && result.diarized) diarizedMs += chunkMs
       if (!result.ok) {
         if (result.status === 429 || result.status === null || result.status >= 500) {
           retryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, ++consecutiveFailures))
@@ -383,7 +388,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
 
   return {
     ready,
-    async startMicSession(onTranscript, onError) {
+    async startMicSession(onTranscript, onError, useDiarization = true) {
       if (!ready) {
         throw new Error(notReadyMessage)
       }
@@ -398,6 +403,8 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       framesReceived = bytesReceived = chunksFlushed = chunksOk = audioMs = 0
       lastError = ''
       active = true
+      diarize = useDiarization
+      diarizedMs = 0
     },
     sendAudioFrame(frame, role = 'unknown') {
       if (!active) return
@@ -439,7 +446,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       return stopping
     },
     stats() {
-      return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError, audioMs }
+      return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError, audioMs, diarizedMs }
     },
     async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       if (!ready) return { ok: false as const, error: notReadyMessage }

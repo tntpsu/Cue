@@ -7,6 +7,7 @@ import { summarizeDirections } from './audio-role'
 import {
   type AttributionStats,
   attribute,
+  confirmedOther,
   emptyAttributionStats,
   summarizeAttribution,
   tallyAttribution,
@@ -102,6 +103,8 @@ let candidateQuestion = false
 let questionText = ''
 let lastAudioAt = 0
 let audioFramesSeen = 0
+let sessionSpeakerLabels = false
+let sessionOthersOnly = false
 let isRealMode = false // true when transport.ready (provider keys or Worker configured)
 // v0.5.0: provider keys from phone settings. Hydrated at bootstrap; the
 // transport is rebuilt from these + the Worker fields whenever either changes.
@@ -348,13 +351,13 @@ root.innerHTML = `
         <label>Which speaker is you? (fallback)
           <select id="wearer-speaker-id" style="padding: .35rem; margin-left: .5rem; max-width: 100%; box-sizing: border-box;">
             <option value="-1">None / auto-detect (don't filter)</option>
-            <option value="0">Speaker A is me</option>
-            <option value="1">Speaker B is me</option>
-            <option value="2">Speaker C is me</option>
-            <option value="3">Speaker D is me</option>
+            <option value="0">S1 is me</option>
+            <option value="1">S2 is me</option>
+            <option value="2">S3 is me</option>
+            <option value="3">S4 is me</option>
           </select>
         </label>
-        <p style="color: #7b7b7b; font-size: .85em; margin: 0;">Used when the speaker tag is off or absent (phone mic). Deepgram numbers speakers afresh in every 2.5 s chunk, so "Speaker A" is whoever spoke first in each chunk; this is a rough filter, not an identity. Watch the glasses for [A]/[B]/etc labels, then pick yours.</p>
+        <p style="color: #7b7b7b; font-size: .85em; margin: 0;">A rough fallback when labels are on and the G2 tag is absent. Labels can reset between audio chunks. Confirmed-other mode never trusts this picker.</p>
         <p id="wearer-status" style="color: #2a2; font-size: .85em; min-height: 1.2em; margin: 0;"></p>
 
         <button id="calibrate-me" type="button" style="padding: .35rem .7rem; cursor: pointer; max-width: 220px; margin-top: .25rem;">Calibrate me (one-tap)</button>
@@ -479,7 +482,7 @@ wearerSpeakerSelect.addEventListener('change', async () => {
   wearerStatus.style.color = '#2a2'
   wearerStatus.textContent = wearerSpeakerId < 0
     ? 'Auto-detect: no filter applied; suggestions consider all speech.'
-    : `Speaker ${speakerLabel(wearerSpeakerId)} = you. Your lines won't be sent to the suggestion model.`
+    : `S${wearerSpeakerId + 1} = you when the fallback is used.`
   window.setTimeout(() => { wearerStatus.textContent = '' }, 5000)
   void paint()
 })
@@ -595,9 +598,9 @@ function renderGlasses(): string {
   const recent = conversation.slice(-MAX_DISPLAYED_TURNS)
   if (recent.length > 0) {
     for (const turn of recent) {
-      const label = speakerLabel(turn.speaker)
-      const youMarker = turn.wearer ? ' (you)' : ''
-      lines.push(trunc(`[${label}${youMarker}] ${turn.text}`, 76))
+      const label = turn.label === undefined ? speakerLabel(turn.speaker) : turn.label
+      const prefix = label ? `[${label}${turn.wearer ? ' (you)' : ''}] ` : turn.wearer ? '[ME] ' : ''
+      lines.push(trunc(prefix + turn.text, 76))
     }
   } else if (lastTranscript) {
     // Mock mode + early frames before any conversation turn lands.
@@ -730,6 +733,8 @@ async function toggleMic(): Promise<void> {
     attemptedRevision = 0
     candidateQuestion = false
     questionText = ''
+    sessionOthersOnly = othersOnly.checked
+    sessionSpeakerLabels = speakerLabels.checked
     suggestionInFlight = false
     // User re-engaged after auto-pause — clear the stale notice.
     autoPausedReason = ''
@@ -769,7 +774,7 @@ async function stopSession(): Promise<void> {
   if (metrics) {
     const stats = active?.stats()
     metrics.audioMinutes = (stats?.audioMs ?? 0) / 60_000
-    metrics.diarizedMinutes = metrics.audioMinutes
+    metrics.diarizedMinutes = (stats?.diarizedMs ?? 0) / 60_000
     metrics.sttRequests = stats?.chunksFlushed ?? 0
     metrics.sttFailures = metrics.sttRequests - (stats?.chunksOk ?? 0)
     const failures = (even?.getDisplayFailures?.() ?? 0) - displayFailuresAtStart
@@ -863,7 +868,7 @@ async function startRealSession(active: CueTransport): Promise<void> {
         }
         void paint()
       }
-    })
+    }, sessionSpeakerLabels)
   } catch {
     micOn = false
     sessionTransport = null
@@ -913,7 +918,7 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   // phone, anchor the FIRST non-empty speaker we see as wearer + clear
   // the one-shot flag. Persists to storage so it survives reload. Only
   // matters for utterances the speaker tag cannot place.
-  if (calibratingNow && raw.length > 0) {
+  if (calibratingNow && raw.length > 0 && sessionSpeakerLabels && !sessionOthersOnly) {
     const firstSpeaker = raw[0].speaker
     wearerSpeakerId = firstSpeaker
     calibratingNow = false
@@ -923,26 +928,28 @@ function onTranscriptFrame(e: TranscriptEvent): void {
     if (wearerSpeakerSelect) wearerSpeakerSelect.value = String(firstSpeaker)
     if (calibrateStatus) {
       calibrateStatus.style.color = '#2a2'
-      calibrateStatus.textContent = `Got it — Speaker ${speakerLabel(firstSpeaker)} is you.`
+      calibrateStatus.textContent = `Got it: S${firstSpeaker + 1} is your fallback label.`
       window.setTimeout(() => { calibrateStatus.textContent = '' }, 5_000)
     }
-    setGlassesNotice(`Got it: Speaker ${speakerLabel(firstSpeaker)} is you`, 5_000)
+    setGlassesNotice(`Got it: S${firstSpeaker + 1} is your fallback label`, 5_000)
   }
 
   // v0.8.0: who spoke each utterance. The Even speaker tag over the
   // utterance's span decides when it can; the picker's Deepgram id is the
   // fallback, since those ids restart at 0 in every chunk.
   const turns = raw.map(u => {
-    const verdict = autoWearer ? attribute(u, e.roles ?? [], e.chunkMs ?? 0) : null
+    const verdict = (autoWearer || sessionOthersOnly) ? attribute(u, e.roles ?? [], e.chunkMs ?? 0) : null
     if (verdict) tallyAttribution(attributionStats, verdict)
-    const wearer = verdict?.wearer ?? (wearerSpeakerId >= 0 && u.speaker === wearerSpeakerId)
-    return { speaker: u.speaker, text: u.text, wearer }
+    const other = sessionOthersOnly && confirmedOther(u, e.roles ?? [])
+    const usePicker = sessionSpeakerLabels && !sessionOthersOnly
+    const wearer = !other && (verdict?.wearer ?? (usePicker && wearerSpeakerId >= 0 && u.speaker === wearerSpeakerId))
+    return { speaker: u.speaker, text: u.text, wearer, other }
   })
 
-  // Accumulate into the conversation (same-speaker turns merge so words
-  // stream in until the speaker actually changes).
+  // Deepgram numbers speakers within each batch; don't merge across batches.
   for (const t of turns) {
-    appendTurn(conversation, t.speaker, t.text, Date.now(), t.wearer)
+    const label = sessionSpeakerLabels ? `S${t.speaker + 1}` : sessionOthersOnly && t.other ? 'OTHER' : null
+    appendTurn(conversation, t.speaker, t.text, Date.now(), t.wearer, undefined, label)
   }
 
   // Build the rolling LLM-context buffer EXCLUDING the wearer's lines
@@ -950,7 +957,7 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   // what the wearer just said).
   if (e.isFinal) {
     const otherLines = turns
-      .filter(t => !t.wearer)
+      .filter(t => sessionOthersOnly ? t.other : !t.wearer)
       .map(t => t.text)
       .join(' ')
     if (otherLines.trim().length > 0) {
@@ -991,7 +998,7 @@ async function maybeRequestSuggestions(): Promise<void> {
       transcriptLen: liveTranscript.length,
     },
     Date.now(),
-    questionOnly.checked ? { ...DEFAULT_TRIGGER, minTranscriptChars: 1 } : DEFAULT_TRIGGER,
+    questionOnly.checked || sessionOthersOnly ? { ...DEFAULT_TRIGGER, minTranscriptChars: 1 } : DEFAULT_TRIGGER,
   )
   if (!fire) return
   attemptedRevision = transcriptRevision
@@ -1001,7 +1008,8 @@ async function maybeRequestSuggestions(): Promise<void> {
   const askedText = questionText
   let detected = candidateQuestion
   try {
-    if (questionOnly.checked && !detected) {
+    const onlyQuestions = questionOnly.checked || sessionOthersOnly
+    if (onlyQuestions && !detected) {
       if (!questionClassifier.checked || questionScore(askedText) === 0) return
       const t = performance.now()
       if (requestMetrics) requestMetrics.llmRequests++
@@ -1023,7 +1031,7 @@ async function maybeRequestSuggestions(): Promise<void> {
     if (requestMetrics) requestMetrics.llmRequests++
     const result = await active.requestSuggestions({
       mode,
-      transcript: questionOnly.checked ? askedText : liveTranscript,
+      transcript: onlyQuestions ? askedText : liveTranscript,
       customPrompt,
       detail: answerDetail ?? undefined,
       // v0.4.2: send recent suggestions so worker can dedupe — no LLM
@@ -1181,12 +1189,17 @@ questionPanel.innerHTML = `
   <label><input id="question-classifier" type="checkbox"> Ask the AI about borderline questions (extra paid calls)</label>
   <label>Answer detail <select id="answer-detail"><option value="">Coach defaults</option>
   <option value="short">Short</option><option value="medium">Medium</option><option value="detailed">Detailed</option></select></label>
+  <br><label><input id="speaker-labels" type="checkbox" checked> Deepgram speaker labels (S1/S2; labels can reset between audio chunks)</label><br>
+  <label><input id="others-only" type="checkbox"> Only answer questions from confirmed other speakers</label>
+  <p>Speaker changes apply to the next session. Without reliable G2 speaker tags, confirmed-other mode skips the question.</p>
 `
 metricsPanel.after(questionPanel)
 const questionOnly = questionPanel.querySelector<HTMLInputElement>('#question-only')!
 const questionClassifier = questionPanel.querySelector<HTMLInputElement>('#question-classifier')!
 const questionSensitivity = questionPanel.querySelector<HTMLSelectElement>('#question-sensitivity')!
 const answerDetailInput = questionPanel.querySelector<HTMLSelectElement>('#answer-detail')!
+const speakerLabels = questionPanel.querySelector<HTMLInputElement>('#speaker-labels')!
+const othersOnly = questionPanel.querySelector<HTMLInputElement>('#others-only')!
 let answerDetail: AnswerDetail | null = null
 function selectedSensitivity(): QuestionSensitivity {
   const value = questionSensitivity.value
@@ -1197,6 +1210,7 @@ questionPanel.addEventListener('change', () => {
   answerDetail = isAnswerDetail(answerDetailInput.value) ? answerDetailInput.value : null
   void even?.setStorage(QUESTION_SETTINGS, JSON.stringify({
     only: questionOnly.checked, classifier: questionClassifier.checked, sensitivity: selectedSensitivity(), detail: answerDetail,
+    speakerLabels: speakerLabels.checked, othersOnly: othersOnly.checked,
   }))
   void paint()
 })
@@ -1365,6 +1379,8 @@ async function bootstrap(): Promise<void> {
       if (q.sensitivity === 'low' || q.sensitivity === 'high') questionSensitivity.value = q.sensitivity
       answerDetail = isAnswerDetail(q.detail) ? q.detail : null
       answerDetailInput.value = answerDetail ?? ''
+      speakerLabels.checked = q.speakerLabels !== false
+      othersOnly.checked = q.othersOnly === true
     } catch { /* Malformed settings fall back to balanced, local detection. */ }
   }
 
