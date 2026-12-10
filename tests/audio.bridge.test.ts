@@ -196,6 +196,20 @@ afterEach(() => {
 const CHUNK_BYTES = 80_000
 
 describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
+  it('does not pay for the same transcript again while the room is quiet', async () => {
+    const calls: Array<{ url: string; method: string }> = []
+    installFakeFetch({ calls, utterancesQueue: [[{ speaker: 0, text: 'What would you like to talk about?' }]] })
+    await bootMocked({ 'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
+      'cue:worker-token:v1': 'secret' })
+    vi.useFakeTimers()
+    try {
+      fake.invokeTap('glasses')
+      await vi.advanceTimersByTimeAsync(100)
+      fake.pumpFrame(new Uint8Array(80_000))
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(calls.filter(c => c.url.endsWith('/suggest'))).toHaveLength(1)
+    } finally { vi.useRealTimers() }
+  })
   it('probes /healthz on mic-on when worker is configured', async () => {
     const calls: FakeFetchOpts['calls'] = []
     installFakeFetch({ calls })

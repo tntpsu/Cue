@@ -4,7 +4,12 @@
 
 A multi-mode conversation coach for Even Realities G2 smart glasses. Listens to the conversation, surfaces 2-3 suggested responses on the display in real time. Pick a mode (Date / Argue calm / Sales close / Sting / Listen well / Interview / Trivia / Custom) to shape the suggestions. The app never speaks for you — it offers cues you say in your own voice.
 
-## Status: v0.8.1 (public submission prep)
+## Status: v0.8.2 (session resilience)
+
+Cue limits retries against slow transcription services and won't repeatedly
+answer the same transcript during silence. A lost mic stream prompts you to
+restart capture; Cue does not promise to keep listening in the background.
+See the [baseline audit](docs/AUDIT.md).
 
 In phone settings, select Anthropic or OpenAI and choose **Test and save keys**.
 Cue sends a silent audio sample and canned setup text to check both keys without

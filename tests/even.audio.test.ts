@@ -34,7 +34,7 @@ function installBridge(opts: BridgeOpts = {}) {
       if (!open) return true
       return answer(source === 'phone' ? opts.phone : opts.glasses)
     },
-    textContainerUpgrade: async () => 0,
+    textContainerUpgrade: async () => true,
     shutDownPageContainer: async () => 0,
     getLocalStorage: async () => '',
     setLocalStorage: async () => true,
@@ -58,6 +58,23 @@ async function boot(opts?: BridgeOpts) {
   if (!runtime) throw new Error('runtime did not connect')
   return { fake, runtime }
 }
+
+it('retries unacknowledged display text and coalesces a burst of pending frames', async () => {
+  installBridge()
+  const bridge = hoisted.bridge as { textContainerUpgrade: (data: { content: string }) => Promise<boolean> }
+  let settle!: (ok: boolean) => void
+  const upgrade = vi.fn().mockImplementationOnce(() => new Promise<boolean>(resolve => { settle = resolve })).mockResolvedValue(true)
+  bridge.textContainerUpgrade = upgrade
+  const runtime = (await connectEvenRuntime('hello'))!
+  const first = runtime.render('test')
+  await Promise.resolve()
+  const stale = runtime.render('stale')
+  const latest = runtime.render('test')
+  settle(false)
+  await Promise.all([first, stale, latest])
+  expect(upgrade.mock.calls.map(([data]) => data.content)).toEqual(['test', 'test'])
+  expect(runtime.getDisplayFailures?.()).toBe(1)
+})
 
 describe('speaker-role gate', () => {
   it('delivers every role when dropSelf is off, tagging each frame for the handler', async () => {

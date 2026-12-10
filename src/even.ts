@@ -51,7 +51,8 @@ export interface MicOptions {
 }
 
 export interface EvenRuntime {
-  render: (text: string) => Promise<void>
+  render: (text: string, force?: boolean) => Promise<void>
+  getDisplayFailures?: () => number
   onTap: (handler: (source: InputSource) => void) => void
   onSwipe: (handler: (dir: SwipeDir, source: InputSource) => void) => void
   onDoubleTap: (handler: (source: InputSource) => void) => void
@@ -137,13 +138,25 @@ export async function connectEvenRuntime(
   if (created !== 0) return null
 
   let lastSent = initial
-  let lastLen = initial.length
-
-  let busy: Promise<unknown> = Promise.resolve()
-  function enqueue<T>(work: () => Promise<T>): Promise<T> {
-    const next = busy.then(work, work) as Promise<T>
-    busy = next.then(() => undefined, () => undefined)
-    return next
+  let pending: { text: string; force: boolean } | undefined
+  let writing: Promise<void> | undefined
+  let failures = 0
+  async function drain(): Promise<void> {
+    while (pending) {
+      const { text, force } = pending
+      pending = undefined
+      if (!force && text === lastSent) continue
+      try {
+        const ok = await bridge.textContainerUpgrade(new TextContainerUpgrade({
+          containerID: MAIN_ID, containerName: MAIN_NAME, content: text,
+        }))
+        if (ok) lastSent = text
+        else { failures += 1; lastSent = '' }
+      } catch {
+        failures += 1
+        lastSent = ''
+      }
+    }
   }
 
   let tapHandler: ((source: InputSource) => void) | null = null
@@ -164,7 +177,7 @@ export async function connectEvenRuntime(
       onDeviceStatusChanged?: (cb: (s: { batteryLevel?: number }) => void) => () => void
     }).onDeviceStatusChanged
     if (typeof maybeOn === 'function') {
-      maybeOn(s => {
+      maybeOn.call(bridge, s => {
         if (typeof s.batteryLevel === 'number') cachedBattery = s.batteryLevel
       })
     }
@@ -218,22 +231,12 @@ export async function connectEvenRuntime(
   })
 
   return {
-    async render(text: string): Promise<void> {
-      if (text === lastSent) return
-      await enqueue(async () => {
-        await bridge.textContainerUpgrade(
-          new TextContainerUpgrade({
-            containerID: MAIN_ID,
-            containerName: MAIN_NAME,
-            contentOffset: 0,
-            contentLength: Math.max(lastLen, text.length),
-            content: text,
-          }),
-        )
-        lastSent = text
-        lastLen = text.length
-      })
+    async render(text: string, force = false): Promise<void> {
+      pending = { text, force: force || !!pending?.force }
+      writing ??= Promise.resolve().then(drain).finally(() => { writing = undefined })
+      await writing
     },
+    getDisplayFailures: () => failures,
     onTap(h) { tapHandler = h },
     onSwipe(h) { swipeHandler = h },
     onDoubleTap(h) { doubleTapHandler = h },
@@ -265,7 +268,7 @@ export async function connectEvenRuntime(
     async stopMic() {
       audioHandler = null
       micSource = null
-      try { await bridge.audioControl(false) } catch { /* ignore */ }
+      try { await withTimeout(bridge.audioControl(false), BRIDGE_TIMEOUT_MS) } catch { /* Handler is already detached. */ }
     },
     getMicSource() { return micSource },
     getAudioStats() { return { ...audioStats } },
@@ -280,7 +283,7 @@ export async function connectEvenRuntime(
     async getBatteryLevel() {
       if (typeof cachedBattery === 'number') return cachedBattery
       try {
-        const info = (await bridge.getDeviceInfo()) as { batteryLevel?: number } | null
+        const info = (await withTimeout(bridge.getDeviceInfo(), BRIDGE_TIMEOUT_MS)) as { batteryLevel?: number } | null
         const lvl = info?.batteryLevel
         if (typeof lvl === 'number') cachedBattery = lvl
         return lvl
