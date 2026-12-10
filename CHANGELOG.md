@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.4
+
+- Use Question detection on the phone to enable question-only answers, adjust sensitivity, or opt into paid borderline classification.
+
 ## 0.8.3
 
 - Measure caption and answer latency and export local session metrics as JSON or CSV. See [the field-test checklist](docs/FIELD_TEST.md).
