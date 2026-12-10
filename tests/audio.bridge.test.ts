@@ -196,6 +196,36 @@ afterEach(() => {
 const CHUNK_BYTES = 80_000
 
 describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
+  it('shows a soft cap on the glasses and phone without stopping live requests', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({ calls, utterancesQueue: [
+      [{ speaker: 0, text: 'What time is the meeting?' }],
+      [{ speaker: 0, text: 'Where are we meeting later tonight?' }],
+    ] })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+      'cue:cost-cap:v1': '0.0001',
+      'cue:questions:v1': JSON.stringify({ detail: 'detailed' }),
+    })
+    vi.useFakeTimers()
+    fake.invokeTap('glasses')
+    await vi.advanceTimersByTimeAsync(100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(fake.lastRender()).toContain('Cost cap reached:')
+    expect(document.querySelector('#metrics-cost-live')?.textContent).toContain('(partial)')
+    expect(fake.micActive()).toBe(true)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(calls!.filter(c => c.url.endsWith('/transcribe'))).toHaveLength(2)
+    expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(2)
+    fake.invokeTap('glasses')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(document.querySelector('#metrics-cost-live')?.textContent).toContain('Last session:')
+    expect(fake.lastRender()).not.toContain('Cost cap reached:')
+  })
   it('does not pay for the same transcript again while the room is quiet', async () => {
     const calls: Array<{ url: string; method: string }> = []
     installFakeFetch({ calls, utterancesQueue: [[{ speaker: 0, text: 'What would you like to talk about?' }]] })

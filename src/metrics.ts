@@ -49,6 +49,10 @@ export class SessionMetrics {
     return this.audioMinutes * RATES.deepgramMinute + this.diarizedMinutes * RATES.diarizationMinute + this.llmUsd
   }
 
+  estimateIncomplete() {
+    return this.missingUsage > 0 || this.sttFailures > 0 || this.llmRequests > this.llmResponses
+  }
+
   snapshot(displayFailures: number, transcript: string, mode: string, endedAt = Date.now()) {
     return {
       startedAt: this.startedAt, durationMs: Math.max(0, endedAt - this.startedAt), mode,
@@ -57,7 +61,7 @@ export class SessionMetrics {
       transport: 'http-batch', socketDrops: 0, socketReconnects: 0,
       displayFailures, questionsDetected: this.questionsDetected, questionsAnswered: this.questionsAnswered,
       audioMinutes: this.audioMinutes, estimatedUsd: this.estimatedUsd(),
-      estimateIncomplete: this.missingUsage > 0 || this.sttFailures > 0 || this.llmRequests > this.llmResponses,
+      estimateIncomplete: this.estimateIncomplete(),
       transcript: transcript.slice(-1500),
     }
   }
