@@ -238,9 +238,10 @@ async function callAnthropic(
     const text = await res.text()
     return jsonResponse(res.status, { ok: false, error: `anthropic ${res.status}: ${text.slice(0, 200)}` })
   }
-  const json = (await res.json()) as { content?: Array<{ text?: string }> }
+  const json = (await res.json()) as { content?: Array<{ text?: string }>; usage?: { input_tokens?: number; output_tokens?: number } }
   const text = json.content?.[0]?.text ?? ''
-  return jsonResponse(200, { ok: true, suggestions: parseNumberedList(text) })
+  return jsonResponse(200, { ok: true, suggestions: parseNumberedList(text),
+    usage: { model: 'claude-haiku-4-5', input: json.usage?.input_tokens, output: json.usage?.output_tokens } })
 }
 
 async function callOpenAI(
@@ -270,9 +271,10 @@ async function callOpenAI(
     const text = await res.text()
     return jsonResponse(res.status, { ok: false, error: `openai ${res.status}: ${text.slice(0, 200)}` })
   }
-  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
+  const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }>; usage?: { prompt_tokens?: number; completion_tokens?: number } }
   const text = json.choices?.[0]?.message?.content ?? ''
-  return jsonResponse(200, { ok: true, suggestions: parseNumberedList(text) })
+  return jsonResponse(200, { ok: true, suggestions: parseNumberedList(text),
+    usage: { model: 'gpt-4o-mini', input: json.usage?.prompt_tokens, output: json.usage?.completion_tokens } })
 }
 
 // Parse "1. foo\n2. bar\n3. baz" into ["foo", "bar", "baz"]. Tolerates

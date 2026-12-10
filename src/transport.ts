@@ -29,6 +29,7 @@ import {
 } from './providers'
 import type { SpeakerRole } from './audio-role'
 import type { RoleSpan } from './attribution'
+import { usageOf, type TokenUsage } from './rates'
 
 export interface TranscriptUtterance {
   speaker: number  // Deepgram-assigned speaker id (0, 1, 2, ...), numbered afresh in every chunk
@@ -51,6 +52,7 @@ export interface TranscriptEvent {
   // ms spans, so attribution.ts can say who spoke each utterance.
   roles: RoleSpan[]
   chunkMs: number
+  capturedAt?: number
 }
 
 export interface CueTransport {
@@ -64,9 +66,9 @@ export interface CueTransport {
     customPrompt?: string
     /** v0.4.2: rolling list of recent suggestions; worker adds a "don't repeat these" instruction to the LLM prompt. */
     recentSuggestions?: string[]
-  }) => Promise<{ ok: true; suggestions: string[] } | { ok: false; error: string }>
+  }) => Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
   /** Diagnostic stats — used by the UI to show whether audio is flowing. */
-  stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string }
+  stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string; audioMs: number }
 }
 
 // Per-fetch debug log entry — captured for every /transcribe and /suggest
@@ -130,7 +132,7 @@ interface TransportBackend {
     | { ok: false; status: number | null; error: string }
   >
   suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[] }):
-    Promise<{ ok: true; suggestions: string[] } | { ok: false; error: string }>
+    Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
 }
 
 // Deepgram reports utterance start/end in seconds from the top of the
@@ -205,8 +207,13 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           redirect: 'error',
         })
         if (!resp.ok) return { ok: false as const, error: `Worker HTTP ${resp.status}` }
-        const result = (await resp.json()) as { ok: true; suggestions: string[] } | { ok: false }
-        return result.ok ? result : { ok: false as const, error: 'Worker could not suggest a reply.' }
+        const result = (await resp.json()) as { ok?: boolean; suggestions?: unknown; usage?: TokenUsage }
+        if (!result.ok || !Array.isArray(result.suggestions)) return { ok: false as const, error: 'Worker could not suggest a reply.' }
+        const suggestions = result.suggestions.filter((s): s is string => typeof s === 'string' && !!s.trim())
+        if (!suggestions.length) return { ok: false as const, error: 'Worker returned no answer text.' }
+        const u = result.usage
+        const usage = u && typeof u.model === 'string' ? usageOf(u.model, u.input, u.output) : undefined
+        return { ok: true as const, suggestions, ...(usage ? { usage } : {}) }
       } catch {
         return { ok: false as const, error: 'Worker network failure. Check connection.' }
       } finally {
@@ -278,6 +285,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
   let onErrorCb: ((msg: string) => void) | null = null
   const pending = new Uint8Array(MAX_PENDING_BYTES)
   let pendingBytes = 0
+  let pendingSince = 0
   // Speaker-role tag per stretch of `pending`, in ms from its start.
   // Consecutive same-role frames extend one span, so a 2.5 s chunk is
   // usually one to three entries.
@@ -294,6 +302,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
   let bytesReceived = 0
   let chunksFlushed = 0
   let chunksOk = 0
+  let audioMs = 0
   let lastError = ''
 
   // POST one accumulated chunk to the worker. We never block the audio
@@ -311,6 +320,8 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
     const chunk = pending.slice(0, pendingBytes)
     const roles = pendingSpans
     const chunkMs = chunk.byteLength / BYTES_PER_MS
+    const capturedAt = pendingSince
+    audioMs += chunkMs
     pendingBytes = 0
     pendingSpans = []
     const url = backend.transcribeUrl
@@ -344,7 +355,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
         status: 200, ms: Date.now() - startedAt, ok: true, bytes: chunk.byteLength,
       })
       if (result.text && onTranscriptCb) {
-        onTranscriptCb({ type: 'transcript', text: result.text, isFinal: true, utterances: result.utterances, roles, chunkMs })
+        onTranscriptCb({ type: 'transcript', text: result.text, isFinal: true, utterances: result.utterances, roles, chunkMs, capturedAt })
       }
     } catch {
       // Backends return errors rather than throwing; this is the last line
@@ -379,6 +390,8 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       pendingSpans = []
       retryAt = 0
       consecutiveFailures = 0
+      framesReceived = bytesReceived = chunksFlushed = chunksOk = audioMs = 0
+      lastError = ''
       active = true
     },
     sendAudioFrame(frame, role = 'unknown') {
@@ -388,6 +401,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       if (Date.now() < retryAt || !frame.byteLength) return
       const count = Math.min(MAX_PENDING_BYTES - pendingBytes, frame.byteLength)
       if (!count) return
+      if (!pendingBytes) pendingSince = performance.now()
       const startMs = pendingBytes / BYTES_PER_MS
       const endMs = startMs + count / BYTES_PER_MS
       const lastSpan = pendingSpans[pendingSpans.length - 1]
@@ -420,7 +434,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       return stopping
     },
     stats() {
-      return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError }
+      return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError, audioMs }
     },
     async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions }) {
       if (!ready) return { ok: false as const, error: notReadyMessage }

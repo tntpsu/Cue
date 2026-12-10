@@ -2,6 +2,7 @@
 // browser-localStorage fallback for the dev preview. Same pattern as Glance.
 
 import type { ModeId } from './modes'
+import type { MetricsRecord } from './metrics'
 
 interface BridgeStorageLike {
   getStorage: (key: string) => Promise<string>
@@ -212,6 +213,34 @@ export async function appendSessionRecord(rec: SessionRecord): Promise<void> {
 
 export async function clearSessionHistory(): Promise<void> {
   await writeRaw(KEY_SESSION_HISTORY, JSON.stringify([]))
+}
+
+const KEY_METRICS = 'cue:metrics:v1'
+let metricsWrite: Promise<void> = Promise.resolve()
+export async function loadMetrics(): Promise<MetricsRecord[]> {
+  try {
+    const records = JSON.parse(await readRaw(KEY_METRICS) ?? '[]') as MetricsRecord[]
+    return Array.isArray(records) ? records.filter(r => r && typeof r.startedAt === 'number' && r.stt && r.llm).slice(0, 24) : []
+  } catch { return [] }
+}
+
+function updateMetrics(update: (records: MetricsRecord[]) => MetricsRecord[]): Promise<void> {
+  const next = metricsWrite.then(async () => {
+    const value = JSON.stringify(update(await loadMetrics()).slice(0, 24))
+    if (bridge) {
+      if (!await bridge.setStorage(KEY_METRICS, value)) throw new Error('Could not save session metrics.')
+    } else window.localStorage.setItem(KEY_METRICS, value)
+  })
+  metricsWrite = next.catch(() => {})
+  return next
+}
+
+export function saveMetrics(record: MetricsRecord): Promise<void> {
+  return updateMetrics(records => [record, ...records])
+}
+
+export async function clearMetrics(): Promise<void> {
+  await updateMetrics(() => [])
 }
 
 export type StoredLlmProvider = 'anthropic' | 'openai'

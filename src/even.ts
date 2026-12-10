@@ -51,7 +51,7 @@ export interface MicOptions {
 }
 
 export interface EvenRuntime {
-  render: (text: string, force?: boolean) => Promise<void>
+  render: (text: string, force?: boolean, onAck?: () => void) => Promise<void>
   getDisplayFailures?: () => number
   onTap: (handler: (source: InputSource) => void) => void
   onSwipe: (handler: (dir: SwipeDir, source: InputSource) => void) => void
@@ -138,19 +138,19 @@ export async function connectEvenRuntime(
   if (created !== 0) return null
 
   let lastSent = initial
-  let pending: { text: string; force: boolean } | undefined
+  let pending: { text: string; force: boolean; onAck?: () => void } | undefined
   let writing: Promise<void> | undefined
   let failures = 0
   async function drain(): Promise<void> {
     while (pending) {
-      const { text, force } = pending
+      const { text, force, onAck } = pending
       pending = undefined
       if (!force && text === lastSent) continue
       try {
         const ok = await bridge.textContainerUpgrade(new TextContainerUpgrade({
           containerID: MAIN_ID, containerName: MAIN_NAME, content: text,
         }))
-        if (ok) lastSent = text
+        if (ok) { lastSent = text; onAck?.() }
         else { failures += 1; lastSent = '' }
       } catch {
         failures += 1
@@ -231,8 +231,8 @@ export async function connectEvenRuntime(
   })
 
   return {
-    async render(text: string, force = false): Promise<void> {
-      pending = { text, force: force || !!pending?.force }
+    async render(text: string, force = false, onAck?: () => void): Promise<void> {
+      pending = { text, force: force || !!pending?.force, onAck: onAck ?? (pending?.text === text ? pending.onAck : undefined) }
       writing ??= Promise.resolve().then(drain).finally(() => { writing = undefined })
       await writing
     },
