@@ -50,9 +50,11 @@ import {
 import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
 import { isAllowedWorker, validateDirectKeys, WORKER_ORIGINS } from './setup'
 import { exportMetrics, SessionMetrics } from './metrics'
+import { CLASSIFIER_PROMPT, classifierAnswer, isQuestion, questionScore, type QuestionSensitivity } from './questions'
 import {
   appendTurn,
   batteryHeaderSuffix,
+  DEFAULT_TRIGGER,
   pruneTurns,
   shouldRequestSuggestion,
   speakerLabel,
@@ -95,6 +97,8 @@ let displayFailuresAtStart = 0
 let micTransition = false
 let transcriptRevision = 0
 let attemptedRevision = 0
+let candidateQuestion = false
+let questionText = ''
 let lastAudioAt = 0
 let audioFramesSeen = 0
 let isRealMode = false // true when transport.ready (provider keys or Worker configured)
@@ -717,6 +721,8 @@ async function toggleMic(): Promise<void> {
     transportAlert = null
     transcriptRevision = 0
     attemptedRevision = 0
+    candidateQuestion = false
+    questionText = ''
     suggestionInFlight = false
     // User re-engaged after auto-pause — clear the stale notice.
     autoPausedReason = ''
@@ -945,6 +951,9 @@ function onTranscriptFrame(e: TranscriptEvent): void {
       lastChunkText = otherLines
       lastChunkAt = Date.now()
       transcriptRevision += 1
+      questionText = otherLines.slice(-500)
+      candidateQuestion = isQuestion(questionText, selectedSensitivity())
+      if (candidateQuestion && metrics) metrics.questionsDetected++
     }
     // Idle auto-pause is "any speech," not "other-only" — we don't want
     // a wearer-only chunk to be considered idle.
@@ -975,21 +984,39 @@ async function maybeRequestSuggestions(): Promise<void> {
       transcriptLen: liveTranscript.length,
     },
     Date.now(),
+    questionOnly.checked ? { ...DEFAULT_TRIGGER, minTranscriptChars: 1 } : DEFAULT_TRIGGER,
   )
   if (!fire) return
   attemptedRevision = transcriptRevision
   suggestionInFlight = true
   lastSuggestionAt = Date.now()
-  sessionSuggestionCount += 1
+  const requestMetrics = metrics
+  const askedText = questionText
+  let detected = candidateQuestion
   try {
+    if (questionOnly.checked && !detected) {
+      if (!questionClassifier.checked || questionScore(askedText) === 0) return
+      const t = performance.now()
+      if (requestMetrics) requestMetrics.llmRequests++
+      const classification = await active.requestSuggestions({ mode: 'custom', transcript: askedText, customPrompt: CLASSIFIER_PROMPT })
+      if (classification.ok) requestMetrics?.answer(performance.now() - t, classification.usage, true)
+      if (owner !== sessionId || mode !== currentMode) return
+      if (!classification.ok) {
+        setGlassesNotice('Question AI unavailable. Using local rules.', 4500)
+        return
+      }
+      if (classifierAnswer(classification.suggestions) !== true) return
+      detected = true
+      if (requestMetrics) requestMetrics.questionsDetected++
+    }
     const customPrompt = mode === 'custom' ? await getCustomPrompt() : undefined
     if (owner !== sessionId || mode !== currentMode) return
-    const requestMetrics = metrics
     const requestedAt = performance.now()
+    sessionSuggestionCount += 1
     if (requestMetrics) requestMetrics.llmRequests++
     const result = await active.requestSuggestions({
       mode,
-      transcript: liveTranscript,
+      transcript: questionOnly.checked ? askedText : liveTranscript,
       customPrompt,
       // v0.4.2: send recent suggestions so worker can dedupe — no LLM
       // re-emitting the same advice 3 times in a row. Trivia opts out: a
@@ -999,6 +1026,7 @@ async function maybeRequestSuggestions(): Promise<void> {
     if (result.ok) requestMetrics?.answer(performance.now() - requestedAt, result.usage)
     if (owner !== sessionId || mode !== currentMode) return
     if (result.ok) {
+      if (detected && requestMetrics && !result.suggestions.every(s => /no question heard/i.test(s))) requestMetrics.questionsAnswered++
       suggestions = result.suggestions
       // Track the new suggestions for next-call dedupe.
       for (const s of result.suggestions) {
@@ -1136,6 +1164,28 @@ metricsPanel.innerHTML = `
   <textarea id="metrics-output" aria-label="Metrics export text" readonly hidden></textarea>
 `
 sessionHistoryEl.after(metricsPanel)
+const questionPanel = document.createElement('section')
+questionPanel.innerHTML = `
+  <h2>Question detection</h2>
+  <label><input id="question-only" type="checkbox"> Answer questions only</label><br>
+  <label>Sensitivity <select id="question-sensitivity"><option value="low">Punctuation only</option>
+  <option value="medium" selected>Balanced</option><option value="high">More inclusive</option></select></label><br>
+  <label><input id="question-classifier" type="checkbox"> Ask the AI about borderline questions (extra paid calls)</label>
+`
+metricsPanel.after(questionPanel)
+const questionOnly = questionPanel.querySelector<HTMLInputElement>('#question-only')!
+const questionClassifier = questionPanel.querySelector<HTMLInputElement>('#question-classifier')!
+const questionSensitivity = questionPanel.querySelector<HTMLSelectElement>('#question-sensitivity')!
+function selectedSensitivity(): QuestionSensitivity {
+  const value = questionSensitivity.value
+  return value === 'low' || value === 'high' ? value : 'medium'
+}
+const QUESTION_SETTINGS = 'cue:questions:v1'
+questionPanel.addEventListener('change', () => {
+  void even?.setStorage(QUESTION_SETTINGS, JSON.stringify({
+    only: questionOnly.checked, classifier: questionClassifier.checked, sensitivity: selectedSensitivity(),
+  }))
+})
 const metricsSummary = metricsPanel.querySelector<HTMLInputElement>('#metrics-summary')!
 const metricsTranscript = metricsPanel.querySelector<HTMLInputElement>('#metrics-transcript')!
 const metricsStatus = metricsPanel.querySelector<HTMLElement>('#metrics-status')!
@@ -1294,6 +1344,12 @@ async function bootstrap(): Promise<void> {
 
   if (even) {
     setStorageBridge({ getStorage: even.getStorage, setStorage: even.setStorage })
+    try {
+      const q = JSON.parse(await even.getStorage(QUESTION_SETTINGS) || '{}')
+      questionOnly.checked = q.only === true
+      questionClassifier.checked = q.classifier === true
+      if (q.sensitivity === 'low' || q.sensitivity === 'high') questionSensitivity.value = q.sensitivity
+    } catch { /* Malformed settings fall back to balanced, local detection. */ }
   }
 
   // Hydrate state.

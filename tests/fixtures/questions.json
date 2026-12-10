@@ -1,0 +1,17 @@
+[
+  ["Where is the station?", true],
+  ["Could you repeat that", true],
+  ["what time does it start", true],
+  ["Is the coffee ready", true],
+  ["So where can we park", true],
+  ["Did the package arrive?", true],
+  ["You got it, right", true],
+  ["Any questions", true],
+  ["I know where the station is.", false],
+  ["The meeting starts at nine.", false],
+  ["What a nice view.", false],
+  ["How nice of you.", false],
+  ["More coffee would be welcome.", false],
+  ["He asked when we were arriving.", false],
+  ["", false]
+]

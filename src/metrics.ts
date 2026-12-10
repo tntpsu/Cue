@@ -36,8 +36,10 @@ export class SessionMetrics {
   questionsDetected = 0
   questionsAnswered = 0
 
-  answer(ms: number, usage?: TokenUsage) {
-    this.llm.add(ms)
+  llmResponses = 0
+  answer(ms: number, usage?: TokenUsage, classify = false) {
+    if (!classify) this.llm.add(ms)
+    this.llmResponses++
     const cost = tokenCost(usage)
     if (cost === undefined) this.missingUsage++
     else this.llmUsd += cost
@@ -55,7 +57,7 @@ export class SessionMetrics {
       transport: 'http-batch', socketDrops: 0, socketReconnects: 0,
       displayFailures, questionsDetected: this.questionsDetected, questionsAnswered: this.questionsAnswered,
       audioMinutes: this.audioMinutes, estimatedUsd: this.estimatedUsd(),
-      estimateIncomplete: this.missingUsage > 0 || this.sttFailures > 0 || this.llmRequests > this.llm.summary().samples,
+      estimateIncomplete: this.missingUsage > 0 || this.sttFailures > 0 || this.llmRequests > this.llmResponses,
       transcript: transcript.slice(-1500),
     }
   }
