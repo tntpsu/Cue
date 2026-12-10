@@ -45,9 +45,11 @@ import {
   setDirectKeys,
   setWorkerToken,
   setWorkerUrl,
+  clearMetrics, loadMetrics, saveMetrics,
 } from './storage'
 import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
 import { isAllowedWorker, validateDirectKeys, WORKER_ORIGINS } from './setup'
+import { exportMetrics, SessionMetrics } from './metrics'
 import {
   appendTurn,
   batteryHeaderSuffix,
@@ -88,6 +90,8 @@ let idleAutoPauseMs = DEFAULT_IDLE_AUTO_PAUSE_MIN * 60_000
 let transport: CueTransport | null = null
 let sessionTransport: CueTransport | null = null
 let sessionId = 0
+let metrics: SessionMetrics | null = null
+let displayFailuresAtStart = 0
 let micTransition = false
 let transcriptRevision = 0
 let attemptedRevision = 0
@@ -641,12 +645,12 @@ function renderGlasses(): string {
   return lines.join('\n')
 }
 
-async function paint(force = false): Promise<void> {
+async function paint(force = false, onAck?: () => void): Promise<void> {
   if (!even) return
   const tag = !agreedToPrivacy ? 'gate' : !micOn ? 'idle' : proactiveActive ? 'proactive' : 'live'
   // eslint-disable-next-line no-console
   console.log(`[cue:state] mode=${currentMode} mic=${micOn ? 'on' : 'off'} stage=${tag} suggestions=${suggestions.length}`)
-  void even.render(renderGlasses(), force).catch(() => {
+  void even.render(renderGlasses(), force, onAck).catch(() => {
     status.textContent = 'Display unavailable. Reopen Cue if it does not recover.'
   })
 }
@@ -721,6 +725,8 @@ async function toggleMic(): Promise<void> {
     lastChunkText = ''
     // v0.4.3: start a new session record; reset counters
     sessionStartedAt = Date.now()
+    metrics = new SessionMetrics()
+    displayFailuresAtStart = even?.getDisplayFailures?.() ?? 0
     sessionSuggestionCount = 0
     // Reset the LLM transcript window so the new session starts fresh
     liveTranscript = ''
@@ -740,12 +746,29 @@ async function toggleMic(): Promise<void> {
 
 async function stopSession(): Promise<void> {
   micOn = false
+  const endedAt = Date.now()
   sessionId += 1
   stopMockTimer()
   stopMicTick()
   const active = sessionTransport
   if (active) await Promise.all([even?.stopMic(), active.endMicSession()])
   sessionTransport = null
+  if (metrics) {
+    const stats = active?.stats()
+    metrics.audioMinutes = (stats?.audioMs ?? 0) / 60_000
+    metrics.diarizedMinutes = metrics.audioMinutes
+    metrics.sttRequests = stats?.chunksFlushed ?? 0
+    metrics.sttFailures = metrics.sttRequests - (stats?.chunksOk ?? 0)
+    const failures = (even?.getDisplayFailures?.() ?? 0) - displayFailuresAtStart
+    const record = metrics.snapshot(failures, metricsTranscript.checked ? liveTranscript : '', currentMode, endedAt)
+    metrics = null
+    try {
+      await saveMetrics(record)
+      if (metricsSummary.checked) setGlassesNotice(`Session: ${Math.round(record.durationMs / 60_000)} min | ${record.llmRequests} replies requested`, 6500)
+    } catch {
+      setGlassesNotice('Session metrics could not be saved.', 6000)
+    }
+  }
   if (sessionStartedAt > 0 && liveTranscript.trim()) {
     await appendSessionRecord({
       startedAt: sessionStartedAt, endedAt: Date.now(), mode: currentMode,
@@ -931,7 +954,11 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   // Keep lastTranscript for the (now-deprecated) single-line fallback,
   // but renderGlasses now reads from `conversation` directly.
   lastTranscript = e.text
-  void paint()
+  const capturedAt = e.capturedAt
+  const ownerMetrics = micOn ? metrics : null
+  void paint(false, () => {
+    if (ownerMetrics && metrics === ownerMetrics && capturedAt !== undefined) ownerMetrics.stt.add(performance.now() - capturedAt)
+  })
 }
 
 async function maybeRequestSuggestions(): Promise<void> {
@@ -957,6 +984,9 @@ async function maybeRequestSuggestions(): Promise<void> {
   try {
     const customPrompt = mode === 'custom' ? await getCustomPrompt() : undefined
     if (owner !== sessionId || mode !== currentMode) return
+    const requestMetrics = metrics
+    const requestedAt = performance.now()
+    if (requestMetrics) requestMetrics.llmRequests++
     const result = await active.requestSuggestions({
       mode,
       transcript: liveTranscript,
@@ -966,6 +996,7 @@ async function maybeRequestSuggestions(): Promise<void> {
       // repeated question deserves the same answer.
       recentSuggestions: modeById(currentMode).dedupeSuggestions ? recentSuggestionsRing.slice() : [],
     })
+    if (result.ok) requestMetrics?.answer(performance.now() - requestedAt, result.usage)
     if (owner !== sessionId || mode !== currentMode) return
     if (result.ok) {
       suggestions = result.suggestions
@@ -1092,6 +1123,48 @@ renderFetchLog()
 
 // v0.4.3 — Session history panel (past mic sessions)
 const sessionHistoryEl = document.querySelector<HTMLDivElement>('#session-history')!
+const metricsPanel = document.createElement('section')
+metricsPanel.innerHTML = `
+  <h2>Session metrics</h2>
+  <p>Stored on this phone. Exports omit conversation text unless you opt in.</p>
+  <label><input id="metrics-transcript" type="checkbox"> Retain transcript tails for metrics export (off by default)</label><br>
+  <label><input id="metrics-summary" type="checkbox"> Show end-of-session summary on glasses</label><br>
+  <button id="metrics-json" type="button">Export JSON</button>
+  <button id="metrics-csv" type="button">Export CSV</button>
+  <button id="metrics-clear" type="button">Clear metrics</button>
+  <p id="metrics-status" role="status"></p>
+  <textarea id="metrics-output" aria-label="Metrics export text" readonly hidden></textarea>
+`
+sessionHistoryEl.after(metricsPanel)
+const metricsSummary = metricsPanel.querySelector<HTMLInputElement>('#metrics-summary')!
+const metricsTranscript = metricsPanel.querySelector<HTMLInputElement>('#metrics-transcript')!
+const metricsStatus = metricsPanel.querySelector<HTMLElement>('#metrics-status')!
+const metricsOutput = metricsPanel.querySelector<HTMLTextAreaElement>('#metrics-output')!
+for (const format of ['json', 'csv'] as const) {
+  metricsPanel.querySelector(`#metrics-${format}`)!.addEventListener('click', () => {
+    void (async () => {
+      const rows = await loadMetrics()
+      const include = metricsTranscript.checked
+      const content = exportMetrics(rows, include, format)
+      metricsOutput.value = content
+      metricsOutput.hidden = false
+      metricsStatus.textContent = `${rows.length} sessions. Copy the text if download is unavailable.`
+      const href = URL.createObjectURL(new Blob([content], { type: format === 'json' ? 'application/json' : 'text/csv' }))
+      const link = document.createElement('a')
+      link.href = href
+      link.download = `cue-metrics.${format}`
+      link.click()
+      window.setTimeout(() => URL.revokeObjectURL(href), 5000)
+    })().catch(() => { metricsStatus.textContent = 'Download unavailable. Use the export text if shown.' })
+  })
+}
+metricsPanel.querySelector('#metrics-clear')!.addEventListener('click', () => {
+  void clearMetrics().then(() => {
+    metricsOutput.value = ''
+    metricsOutput.hidden = true
+    metricsStatus.textContent = 'Metrics cleared.'
+  }).catch(() => { metricsStatus.textContent = 'Could not clear metrics.' })
+})
 const sessionHistoryClearBtn = document.querySelector<HTMLButtonElement>('#session-history-clear')!
 const sessionHistoryRefreshBtn = document.querySelector<HTMLButtonElement>('#session-history-refresh')!
 sessionHistoryClearBtn.addEventListener('click', async () => {

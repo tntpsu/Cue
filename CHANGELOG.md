@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.3
+
+- Measure caption and answer latency and export local session metrics as JSON or CSV. See [the field-test checklist](docs/FIELD_TEST.md).
+
 ## 0.8.2
 
 - Isolate capture and answers by session, stop capture before exiting, and stop repeated paid calls during silence.

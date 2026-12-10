@@ -15,6 +15,7 @@
 // mic/network permission text.
 
 import { MODES, type ModeId } from './modes'
+import { usageOf, type TokenUsage } from './rates'
 
 export type LlmProvider = 'anthropic' | 'openai'
 export type KeyKind = 'deepgram' | LlmProvider
@@ -50,7 +51,7 @@ export type TranscribeResult =
   | { ok: true; text: string; utterances: DirectUtterance[] }
   | { ok: false; status: number | null; error: string }
 export type SuggestResult =
-  | { ok: true; suggestions: string[] }
+  | { ok: true; suggestions: string[]; usage?: TokenUsage }
   | { ok: false; status: number | null; error: string }
 
 /** A Blob-safe copy of the bytes: lib.dom's BlobPart wants an ArrayBuffer-backed
@@ -226,11 +227,16 @@ export async function suggestDirect(
     const json = (await resp.json()) as {
       content?: Array<{ text?: string }>
       choices?: Array<{ message?: { content?: string } }>
+      usage?: { input_tokens?: number; output_tokens?: number; prompt_tokens?: number; completion_tokens?: number }
     }
     const text = provider === 'anthropic'
       ? (json.content?.[0]?.text ?? '')
       : (json.choices?.[0]?.message?.content ?? '')
-    return { ok: true, suggestions: parseNumberedList(text) }
+    const suggestions = parseNumberedList(text).filter(Boolean)
+    if (!suggestions.length) return { ok: false, status: resp.status, error: 'AI provider returned no answer text.' }
+    const u = json.usage
+    const usage = usageOf(DIRECT_MODELS[provider], u?.input_tokens ?? u?.prompt_tokens, u?.output_tokens ?? u?.completion_tokens)
+    return { ok: true, suggestions, ...(usage ? { usage } : {}) }
   } catch {
     return { ok: false, status: null, error: 'AI provider network failure. Check connection.' }
   }
