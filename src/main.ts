@@ -66,6 +66,15 @@ import {
   type ConversationTurn,
 } from './utterance'
 
+// simulator-test only — dynamic so production builds drop the fixtures.
+type SimHarness = typeof import('./sim-harness')
+let sim: SimHarness | null = null
+async function loadSimHarness(): Promise<SimHarness | null> {
+  if (import.meta.env.MODE !== 'simulator-test') return null
+  sim ??= await import('./sim-harness')
+  return sim
+}
+
 // --- module state ---
 
 let even: EvenRuntime | null = null
@@ -661,7 +670,10 @@ async function paint(force = false, onAck?: () => void): Promise<void> {
   // eslint-disable-next-line no-console
   console.log(`[cue:state] mode=${currentMode} mic=${micOn ? 'on' : 'off'} stage=${tag} suggestions=${suggestions.length}`)
   const raw = renderGlasses()
-  void even.render(answerDetail ? displayFrame(raw.split('\n')) : raw, force, onAck).catch(() => {
+  const framed = answerDetail ? displayFrame(raw.split('\n')) : raw
+  // simulator-test: log the exact payload handed to the serializing bridge wrapper
+  sim?.logSimDisplay(framed)
+  void even.render(framed, force, onAck).catch(() => {
     status.textContent = 'Display unavailable. Reopen Cue if it does not recover.'
   })
 }
@@ -787,6 +799,7 @@ async function stopSession(): Promise<void> {
   sessionId += 1
   stopMockTimer()
   stopMicTick()
+  sim?.endSimPump()
   const active = sessionTransport
   if (active) await Promise.all([even?.stopMic(), active.endMicSession()])
   sessionTransport = null
@@ -813,6 +826,7 @@ async function stopSession(): Promise<void> {
   }
   sessionStartedAt = 0
   await paint()
+  if (sim) await sim.onSimSessionEnded()
 }
 
 function startMicTick(): void {
@@ -905,6 +919,17 @@ async function startRealSession(active: CueTransport): Promise<void> {
     setGlassesNotice('Mic unavailable. Check permissions.', 6000)
     await paint()
     return
+  }
+  // simulator-test: pump fixture PCM + speakerRole through the same path
+  // (not a bypass). Real glasses audio is unused in that mode.
+  if (sim) {
+    sim.beginSimPump((frame, role) => {
+      if (micOn) {
+        audioFramesSeen += 1
+        lastAudioAt = Date.now()
+        active.sendAudioFrame(frame, role)
+      }
+    })
   }
   lastAudioAt = Date.now()
   audioFramesSeen = 0
@@ -1500,6 +1525,37 @@ async function bootstrap(): Promise<void> {
   // first mic-tick. The tick keeps it fresh while mic is on; without this
   // call the battery glyph is invisible on every cold-start idle render.
   try { cachedBatteryLevel = await even.getBatteryLevel() } catch { /* ignore */ }
+
+  const harness = await loadSimHarness()
+  if (harness) {
+    const runtime = even
+    await harness.installSimHarness({
+      even: runtime,
+      applyQuestionSettings: async s => {
+        speakerLabels.checked = s.speakerLabels
+        othersOnly.checked = s.othersOnly
+        await runtime.setStorage(QUESTION_SETTINGS, JSON.stringify({
+          only: questionOnly.checked,
+          classifier: questionClassifier.checked,
+          sensitivity: selectedSensitivity(),
+          detail: answerDetail,
+          speakerLabels: s.speakerLabels,
+          othersOnly: s.othersOnly,
+        }))
+      },
+      readQuestionSettings: () => ({
+        speakerLabels: speakerLabels.checked,
+        othersOnly: othersOnly.checked,
+      }),
+      rebuildTransport: (url, token) => {
+        workerUrlInput.value = url
+        workerTokenInput.value = token
+        rebuildTransport(url, token)
+        isRealMode = !!transport?.ready
+      },
+    })
+    agreedToPrivacy = true
+  }
 
   await paint()
 }

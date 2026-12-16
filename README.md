@@ -139,7 +139,11 @@ npm run deploy       # build + pack
 npm test             # Vitest unit tests
 npm run test:watch   # Vitest watch mode
 npm run sim          # simulator on :9897 against the dev server
-npm run test:e2e     # simulator regression (needs dev + sim running)
+npm run test:e2e:ci  # mock UX + speaker e2e via scripts/simulator-ci.sh (macOS)
+npm run test:e2e     # mock UX then speakers (needs matching vite mode + sim)
+npm run test:e2e:speakers  # speaker fixtures only (`vite --mode simulator-test`)
+npm run caption-latency    # p50/p95 labels on vs off from fixture or export
+npm run test:coverage      # vitest coverage for speaker modules
 ```
 
 Test on real glasses via QR:

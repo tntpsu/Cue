@@ -91,6 +91,23 @@ describe('transcribeDirect', () => {
     expect(params.has('diarize')).toBe(false)
     expect(params.get('utterances')).toBe('true')
   })
+
+  it('parses Deepgram words[] with punctuated_word when present', async () => {
+    const { f } = mockFetch(() => jsonResponse(200, {
+      results: {
+        channels: [{ alternatives: [{
+          transcript: '2?',
+          words: [{ word: '2', punctuated_word: '2?', start: 0.1, end: 0.4 }],
+        }] }],
+        utterances: [{ speaker: 0, transcript: '2?', confidence: 0.9, start: 0.1, end: 0.4 }],
+      },
+    }))
+    const r = await transcribeDirect(new Uint8Array(3200), 'test', f)
+    expect(r.ok).toBe(true)
+    if (r.ok) {
+      expect(r.words).toEqual([{ word: '2?', startMs: 100, endMs: 400 }])
+    }
+  })
 })
 
 describe('buildSystemPrompt', () => {

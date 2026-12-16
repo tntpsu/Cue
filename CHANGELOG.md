@@ -5,6 +5,7 @@
 - Default Deepgram speaker labels (S1/S2) off; keep confirmed-other answering.
 - Drop self-tagged words before question detection in others-only mode (HandsFree-style), with full-text fallback when the remnant does not parse.
 - Add caption latency compare helper/script (p50/p95 labels on vs off) and document R1 long-press vs Cue's tap-and-hold menu.
+- Add simulator-test speaker e2e (`regression-speakers.mjs` + `simulator-ci.sh` two-phase) with mocked diarized Worker fixtures.
 
 ## 0.8.7
 

@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite'
+import { defineConfig } from 'vitest/config'
 import pkg from './package.json' with { type: 'json' }
 
 // Cue dev server. Port 5176 to avoid colliding with Pulse (5174),
@@ -10,5 +10,16 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 5176,
+  },
+  test: {
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'text-summary'],
+      include: [
+        'src/speaker-filter.ts',
+        'src/metrics.ts',
+      ],
+      // sim-harness.ts is exercised by regression-speakers.mjs on macOS, not vitest.
+    },
   },
 })

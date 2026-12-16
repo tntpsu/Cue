@@ -1,19 +1,23 @@
 #!/usr/bin/env node
 // Summarize caption latency for diarization on vs off from a Cue metrics export.
-// Usage: node scripts/caption-latency.mjs path/to/cue-metrics.json
+// Usage:
+//   node scripts/caption-latency.mjs [path/to/cue-metrics.json]
+//   npm run caption-latency -- --fixture
 //
+// Default with no args / --fixture: tests/fixtures/caption-latency.json (CI).
 // Methodology: each session's sttP50Ms / sttP95Ms come from SessionMetrics
 // (first PCM frame of a chunk → glasses display ack). Cohorts split on
 // diarizedMinutes > 0. Run the same speaker script twice on G2 with labels
 // on then off; export JSON from Session metrics; pass the file here.
 
 import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const path = process.argv[2]
-if (!path) {
-  console.error('Usage: node scripts/caption-latency.mjs <cue-metrics.json>')
-  process.exit(2)
-}
+const HERE = dirname(fileURLToPath(import.meta.url))
+const DEFAULT_FIXTURE = join(HERE, '..', 'tests', 'fixtures', 'caption-latency.json')
+const arg = process.argv[2]
+const path = !arg || arg === '--fixture' ? DEFAULT_FIXTURE : arg
 
 const raw = JSON.parse(readFileSync(path, 'utf8'))
 const sessions = Array.isArray(raw?.sessions) ? raw.sessions : Array.isArray(raw) ? raw : []

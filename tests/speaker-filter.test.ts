@@ -98,5 +98,31 @@ describe('captionSpeakerTag', () => {
     expect(captionSpeakerTag(1)).toBe('S2')
     expect(captionSpeakerTag(8)).toBe('S9')
     expect(captionSpeakerTag(99)).toBe('S9')
+    expect(captionSpeakerTag(-3)).toBe('S1')
+  })
+})
+
+describe('filterWordsDropSelf edge cases', () => {
+  it('respects a custom selfShare threshold on a straddling word', () => {
+    const straddle = [{ word: 'edge', startMs: 1200, endMs: 1700 }] // 200 self / 300 other
+    expect(filterWordsDropSelf(straddle, roles).text).toBe('edge')
+    expect(filterWordsDropSelf(straddle, roles, { selfShare: 0.3 }).text).toBe('')
+  })
+
+  it('can empty the text when every word was the wearer', () => {
+    const onlySelf = words.slice(0, 2)
+    const f = filterWordsDropSelf(onlySelf, roles)
+    expect(f.text).toBe('')
+    expect(f.dropped).toBe(2)
+  })
+})
+
+describe('chooseQuestionText empty filtered remnant', () => {
+  it('falls back when every word was dropped', () => {
+    const onlySelf = words.slice(0, 2)
+    const c = chooseQuestionText('I think', onlySelf, roles, 'medium')
+    expect(c.fallback).toBe(true)
+    expect(c.text).toBe('I think')
+    expect(c.dropped).toBe(2)
   })
 })

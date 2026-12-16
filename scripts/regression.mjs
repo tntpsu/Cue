@@ -109,6 +109,16 @@ async function main() {
   const initial = await fetchConsoleEntries()
   if (initial.length > 0) lastConsoleId = initial[initial.length - 1].id
 
+  // simulator-test mode installs the speaker harness (Worker fixtures).
+  // That path is covered by regression-speakers.mjs; this suite needs
+  // mock mode. scripts/simulator-ci.sh runs the two phases separately.
+  const harness = initial.some(e => typeof e.message === 'string' && e.message.includes('[cue:sim]'))
+  if (harness) {
+    console.log('  (skip) simulator-test harness detected — use npm run test:e2e:speakers')
+    console.log('Result: 0 passed, 0 failed (skipped)')
+    return
+  }
+
   // The privacy gate is the first visible state. To progress past it
   // automatically we'd need to drive the phone-side accept button; the
   // simulator API only injects glasses input. So this test assumes the
