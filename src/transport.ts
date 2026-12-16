@@ -313,6 +313,12 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
   let diarize = true
   let lastError = ''
 
+  function deferTranscription(): void {
+    retryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, ++consecutiveFailures))
+    pendingBytes = 0
+    pendingSpans = []
+  }
+
   // POST one accumulated chunk to the worker. We never block the audio
   // pipeline on a slow request — `inFlight` gates concurrency and any
   // bytes that arrive while a request is in flight just keep accumulating
@@ -339,11 +345,7 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
       const result = await backend.transcribe(chunk, diarize)
       if (result.ok && !diarize && result.diarized) diarizedMs += chunkMs
       if (!result.ok) {
-        if (result.status === 429 || result.status === null || result.status >= 500) {
-          retryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(5, ++consecutiveFailures))
-          pendingBytes = 0
-          pendingSpans = []
-        }
+        if (result.status === 429 || result.status === null || result.status >= 500) deferTranscription()
         lastError = result.status === null
           ? `network: ${result.error.slice(0, 70)}`
           : `HTTP ${result.status} ${result.error.slice(0, 60)}`
@@ -368,8 +370,8 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
         onTranscriptCb({ type: 'transcript', text: result.text, isFinal: true, utterances: result.utterances, roles, chunkMs, capturedAt })
       }
     } catch {
-      // Backends return errors rather than throwing; this is the last line
-      // of defence so a surprise never wedges `inFlight`.
+      // Worker fetch can reject on network loss instead of returning an HTTP status.
+      deferTranscription()
       lastError = 'network: transcription failed'
       logSink?.({
         ts: startedAt, url, method: 'POST',

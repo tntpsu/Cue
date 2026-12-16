@@ -23,7 +23,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 interface FakeRuntime {
-  render: (text: string) => Promise<void>
+  render: (text: string, force?: boolean, onAck?: () => void) => Promise<void>
   onTap: (h: (src: string) => void) => void
   onSwipe: (h: (dir: string, src: string) => void) => void
   onDoubleTap: (h: (src: string) => void) => void
@@ -60,11 +60,16 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
   let frameHandler: ((frame: Uint8Array, role: string) => void) | null = null
   let lastRendered = ''
   let mic = false
+  let frames = 0
   const battery = initialBattery
   const storage: Record<string, string> = {}
 
   const runtime: FakeRuntime = {
-    render: async (text: string) => { lastRendered = text },
+    render: async (text, force, onAck) => {
+      if (!force && text === lastRendered) return
+      lastRendered = text
+      onAck?.()
+    },
     onTap: h => { tapHandler = h },
     onSwipe: () => {},
     onDoubleTap: h => { doubleTapHandler = h },
@@ -72,6 +77,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     onMenuSelect: () => {},
     startMic: async (h: (frame: Uint8Array, role: string) => void) => {
       mic = true
+      frames = 0
       frameHandler = h
       return true
     },
@@ -81,7 +87,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     setStorage: async (k, v) => { storage[k] = v; return true },
     getBatteryLevel: async () => battery,
     getMicSource: () => (mic ? 'glasses' : null),
-    getAudioStats: () => ({ frames: 0, self: 0, other: 0, unknown: 0, dropped: 0 }),
+    getAudioStats: () => ({ frames, self: 0, other: 0, unknown: 0, dropped: 0 }),
     getDirectionStats: () => new Map(),
   }
   return {
@@ -91,19 +97,27 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
     invokeForeground: () => foregroundHandler?.(),
     lastRender: () => lastRendered,
     micActive: () => mic,
-    pumpFrame: (frame: Uint8Array, role = 'unknown') => frameHandler?.(frame, role),
+    pumpFrame: (frame: Uint8Array, role = 'unknown') => {
+      if (!frameHandler) return
+      frames++
+      frameHandler(frame, role)
+    },
     pumpFrames: (count: number, bytes: number, role = 'unknown') => {
       for (let i = 0; i < count; i++) {
         // Deterministic non-zero bytes so any byte-count assertion is meaningful.
         const f = new Uint8Array(bytes)
         for (let j = 0; j < bytes; j++) f[j] = (i + j) & 0xff
-        frameHandler?.(f, role)
+        if (frameHandler) {
+          frames++
+          frameHandler(f, role)
+        }
       }
     },
   }
 }
 
 interface FakeFetchOpts {
+  transcribe?: () => Response
   /** Per-call utterances to return in order. After exhausted, returns text-only. */
   utterancesQueue?: Array<Array<{ speaker: number; text: string; confidence?: number; start?: number; end?: number }>>
   /** Suggestions to return on /suggest. Defaults to a static triple. */
@@ -126,6 +140,7 @@ function installFakeFetch(opts: FakeFetchOpts): void {
       const body = init?.body as Blob | undefined
       const bytes = body ? body.size : 0
       opts.calls?.push({ url, method, bytes })
+      if (opts.transcribe) return opts.transcribe()
       const utts = transcribeQueue.shift() ?? []
       const joined = utts.map(u => u.text).join(' ').trim()
       return new Response(
@@ -194,6 +209,111 @@ afterEach(() => {
 
 // CHUNK_BYTES from transport.ts: 16000 sample-rate × 2 bytes × 2.5s = 80_000.
 const CHUNK_BYTES = 80_000
+
+describe('Cue preflight (virtual time, fake glasses and providers)', () => {
+  const liveStorage = {
+    'cue:privacy-agreed:v1': '1',
+    'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
+    'cue:worker-token:v1': 'local-fixture-only',
+    'cue:questions:v1': JSON.stringify({ only: true }),
+  }
+  const transcript = (text: string) => Response.json({ ok: true, text, utterances: [] })
+
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  it('runs for an hour, answering only fresh scripted questions and exporting metrics', async () => {
+    let chunks = 0
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      transcribe: () => transcript(++chunks % 12 === 1 ? `What time is meeting ${Math.ceil(chunks / 12)}?` : ''),
+    })
+    await bootMocked(liveStorage)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    const pcm = new Uint8Array(CHUNK_BYTES)
+    for (let i = 0; i < 720; i++) {
+      fake.pumpFrame(pcm)
+      await vi.advanceTimersByTimeAsync(5_000)
+    }
+    expect(fake.micActive()).toBe(true)
+    expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(60)
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    const [metrics] = JSON.parse(await fake.runtime.getStorage('cue:metrics:v1'))
+    expect(metrics.durationMs).toBeGreaterThanOrEqual(3_600_000)
+    expect(metrics).toMatchObject({ sttRequests: 720, sttFailures: 0, questionsDetected: 60, questionsAnswered: 60, transcript: '' })
+    expect(metrics.stt.samples).toBeGreaterThan(0)
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    document.querySelector<HTMLButtonElement>('#metrics-json')!.click()
+    await vi.advanceTimersByTimeAsync(10)
+    const exported = JSON.parse(document.querySelector<HTMLTextAreaElement>('#metrics-output')!.value)
+    expect(exported.sessions[0]).toMatchObject({ questionsAnswered: 60 })
+    expect(exported.sessions[0]).not.toHaveProperty('transcript')
+  })
+
+  it('warns during a network drop and clears the warning when captions recover', async () => {
+    let online = false
+    installFakeFetch({ transcribe: () => {
+      if (!online) throw new TypeError('Load failed')
+      return transcript('What is the recovery code?')
+    } })
+    await bootMocked(liveStorage)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(4_100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect(fake.lastRender()).toContain('ERR no connection')
+    online = true
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(10)
+    expect(fake.lastRender()).toContain('What is the recovery code?')
+    expect(fake.lastRender()).not.toContain('ERR no connection')
+    expect(fake.micActive()).toBe(true)
+  })
+
+  it('applies retry cooldown to a dropped network request', async () => {
+    let attempts = 0
+    installFakeFetch({ transcribe: () => {
+      attempts++
+      throw new TypeError('Load failed')
+    } })
+    await bootMocked(liveStorage)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(attempts).toBe(1)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(100)
+    expect(attempts).toBe(1)
+  })
+
+  it('stops on loss of mic frames and can start again when the wearer taps', async () => {
+    installFakeFetch({ transcribe: () => transcript('') })
+    await bootMocked(liveStorage)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(fake.micActive()).toBe(true)
+    await vi.advanceTimersByTimeAsync(14_000)
+    expect(fake.micActive()).toBe(false)
+    expect(fake.lastRender()).toContain('Mic interrupted. Tap to restart.')
+    fake.invokeForeground()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(fake.micActive()).toBe(true)
+    expect(fake.lastRender()).not.toContain('Mic interrupted')
+  })
+})
 
 describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
   it('shows a soft cap on the glasses and phone without stopping live requests', async () => {
