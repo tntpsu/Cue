@@ -54,5 +54,5 @@ cleanup
 # Phase 2: speaker features via mocked diarized Worker fixtures.
 printf '== Phase 2: speaker regression (simulator-test mode) ==\n'
 start_stack simulator-test
-npm run test:e2e:speakers
+CUE_E2E_REQUIRE_SPEAKERS=1 npm run test:e2e:speakers
 # leave cleanup to trap

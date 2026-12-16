@@ -911,9 +911,14 @@ async function startRealSession(active: CueTransport): Promise<void> {
   }
   // Ask the SDK to start the mic. PCM frames flow into transport via
   // sendAudioFrame; transport buffers and POSTs every CHUNK_MS.
-  const ok = await even.startMic((frame, role) => {
-    if (micOn) active.sendAudioFrame(frame, role)
-  }, { dropSelf: dropSelfAudio })
+  // simulator-test: the simulator never answers bridge.audioControl(true), so
+  // awaiting it would hang the session. Fixture frames are pumped straight into
+  // the transport below, so the hardware mic is not needed in that mode.
+  const ok = sim
+    ? true
+    : await even.startMic((frame, role) => {
+        if (micOn) active.sendAudioFrame(frame, role)
+      }, { dropSelf: dropSelfAudio })
   if (!ok) {
     await stopSession()
     setGlassesNotice('Mic unavailable. Check permissions.', 6000)

@@ -103,7 +103,7 @@ function parseDisplay(msg) {
   }
 }
 
-async function runSession(scenarioId, { timeoutMs = 25_000 } = {}) {
+async function runSession(scenarioId, { timeoutMs = 25_000, shot } = {}) {
   const before = await drainConsole()
   const since = before.length > 0 ? before[before.length - 1].id : lastConsoleId
   await input('click')
@@ -121,6 +121,8 @@ async function runSession(scenarioId, { timeoutMs = 25_000 } = {}) {
   const displays = msgs.map(parseDisplay).filter(Boolean)
   const fetches = msgs.filter(m => m.includes('[cue:fetch]'))
   const suggests = msgs.filter(m => m.includes('[cue:sim] suggest#'))
+  // Capture while the session is still live; after mic off the idle screen replaces it.
+  if (shot) await screenshot(shot)
   await input('click')
   await waitForConsole(m => m.includes('mic=off'), { label: `${scenarioId} mic off`, timeoutMs: 5_000 })
   // Allow harness to arm the next scenario / maybe reload.
@@ -136,24 +138,39 @@ async function main() {
   try {
     await ping()
   } catch {
+    if (process.env.CUE_E2E_REQUIRE_SPEAKERS === '1') {
+      console.log('  ✗ simulator not reachable (required by scripts/simulator-ci.sh)')
+      console.log('Result: 0 passed, 1 failed')
+      process.exit(1)
+    }
     console.log('  (skip) simulator not reachable — run via scripts/simulator-ci.sh / npm run test:e2e:ci')
     console.log('Result: 0 passed, 0 failed (skipped)')
     return
   }
-  await drainConsole()
-
-  // Wait for harness. If the app is in normal dev mode, skip.
-  let ready
-  try {
-    ready = await waitForConsole(m => m.includes('[cue:sim] ready') || m.includes('[cue:sim] hydrated'), {
-      timeoutMs: 8_000,
-      label: 'sim harness ready',
-    })
-  } catch {
+  // The harness logs ready/hydrated during app boot, before this script starts,
+  // so look through the whole console history rather than only new entries.
+  const isReady = m => typeof m === 'string' && (m.includes('[cue:sim] ready') || m.includes('[cue:sim] hydrated'))
+  let ready = (await fetchConsoleEntries()).find(e => isReady(e.message))
+  if (!ready) {
+    try {
+      ready = await waitForConsole(m => isReady(m), { timeoutMs: 8_000, label: 'sim harness ready' })
+    } catch {
+      ready = undefined
+    }
+  }
+  if (!ready) {
+    // Under scripts/simulator-ci.sh the harness MUST be present: a missing
+    // harness is a failure, never a silent skip (which would look green in CI).
+    if (process.env.CUE_E2E_REQUIRE_SPEAKERS === '1') {
+      console.log('  ✗ simulator-test harness not detected (required by scripts/simulator-ci.sh)')
+      console.log('Result: 0 passed, 1 failed')
+      process.exit(1)
+    }
     console.log('  (skip) simulator-test harness not detected — run via scripts/simulator-ci.sh')
     console.log('Result: 0 passed, 0 failed (skipped)')
     return
   }
+  await drainConsole()
   check('simulator-test harness ready', true, ready.message.slice(0, 80))
 
   // --- e early: default hydrate is labels off (before content scenarios) ---
@@ -189,7 +206,7 @@ async function main() {
   // --- d + f: labels off ---
   console.log('d/f. Labels off (default) + diarize=0')
   {
-    const s = await runSession('labels-off-default')
+    const s = await runSession('labels-off-default', { shot: '10-speakers-labels-off' })
     const last = s.displays.at(-1)
     check('labels off: no S1/S2 tags in display', !!last && !last.text.includes('[S1]') && !last.text.includes('[S2]'), last?.text.slice(0, 120))
     check(
@@ -198,13 +215,12 @@ async function main() {
       s.fetches.filter(m => m.includes('/transcribe')).slice(-1)[0] ?? '(no fetch)',
     )
     check('labels off: suggest still fires for other speech', s.suggests.length >= 1, `${s.suggests.length} suggests`)
-    await screenshot('10-speakers-labels-off')
   }
 
   // --- a + f: labels on ---
   console.log('a/f. Labels on: S1/S2 + line length + diarize')
   {
-    const s = await runSession('labels-on-captions')
+    const s = await runSession('labels-on-captions', { shot: '11-speakers-labels-on' })
     const tagged = s.displays.filter(d => d.text.includes('[S1]') || d.text.includes('[S2]'))
     check('labels on: captions include S1 and S2', tagged.some(d => d.text.includes('[S1]')) && tagged.some(d => d.text.includes('[S2]')))
     check(
@@ -217,27 +233,27 @@ async function main() {
       s.fetches.some(m => m.includes('/transcribe') && !m.includes('diarize=0')),
       s.fetches.filter(m => m.includes('/transcribe')).slice(-1)[0] ?? '(no fetch)',
     )
-    await screenshot('11-speakers-labels-on')
   }
 
   // --- b: mid-line speaker change ---
   console.log('b. Mid-line speaker change')
   {
-    const s = await runSession('mid-line-speaker-change')
-    const hit = s.displays.find(d => d.text.includes('[S1]') && d.text.includes('[S2]'))
+    const s = await runSession('mid-line-speaker-change', { shot: '12-speakers-midline' })
+    // The wearer's own turn renders as "[S2 (you)]", so accept an optional (you) suffix.
+    const hasS2 = text => /\[S2( \(you\))?\]/.test(text)
+    const hit = s.displays.find(d => d.text.includes('[S1]') && hasS2(d.text))
     check('mid-line change: both S1 and S2 turns appear', !!hit, hit?.text.slice(0, 160))
     // Separate turns: S1 line should not contain the S2 utterance text.
     if (hit) {
       const lines = hit.text.split('\n')
       const s1 = lines.find(l => l.includes('[S1]'))
-      const s2 = lines.find(l => l.includes('[S2]'))
+      const s2 = lines.find(l => hasS2(l))
       check('mid-line change: S1 turn does not merge S2 text', !!s1 && !s1.includes('switch speakers'), s1)
       check('mid-line change: S2 turn present', !!s2 && s2.includes('switch'), s2)
     } else {
       check('mid-line change: S1 turn does not merge S2 text', false)
       check('mid-line change: S2 turn present', false)
     }
-    await screenshot('12-speakers-midline')
   }
 
   // --- c: others-only ---
@@ -256,13 +272,12 @@ async function main() {
     const filtered = await runSession('others-only-word-filter')
     check('others-only: self-word drop still answers other question', filtered.suggests.length >= 1, `${filtered.suggests.length} suggests`)
 
-    const fallback = await runSession('others-only-filter-fallback')
+    const fallback = await runSession('others-only-filter-fallback', { shot: '13-speakers-others-only' })
     check(
       'others-only: non-question remnant fallback does not answer',
       fallback.suggests.length === 0,
       `${fallback.suggests.length} suggests`,
     )
-    await screenshot('13-speakers-others-only')
   }
 
   // --- e: settings round-trip (harness reloads after all-scenarios-done) ---

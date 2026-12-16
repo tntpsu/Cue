@@ -14,7 +14,6 @@ export const SIM_WORKER_URL = WORKER_ORIGINS[0] ?? 'https://cue-worker.tullaipsu
 export const SIM_WORKER_TOKEN = 'sim-harness-bearer'
 export const CAPTION_LINE_MAX = 76
 
-const PHASE_KEY = 'cue:sim-phase:v1'
 
 export interface SimScenario {
   id: string
@@ -86,17 +85,20 @@ export function isSimulatorTestMode(): boolean {
   }
 }
 
+// The simulator forwards console output over fetch (ipc://localhost/console_log).
+// Log through the console as it was before the fetch mock is installed, and never
+// intercept ipc:// traffic, so logging a fetch cannot recurse into itself.
+const rawConsoleLog: (...args: unknown[]) => void = console.log.bind(console)
+
 function log(msg: string): void {
-  // eslint-disable-next-line no-console
-  console.log(`[cue:sim] ${msg}`)
+  rawConsoleLog(`[cue:sim] ${msg}`)
 }
 
 export function logSimDisplay(text: string): void {
   if (!isSimulatorTestMode()) return
   const lines = text.split('\n')
   const max = lines.reduce((m, l) => Math.max(m, l.length), 0)
-  // eslint-disable-next-line no-console
-  console.log(`[cue:display] lines=${lines.length} maxLen=${max} text=${JSON.stringify(text)}`)
+  rawConsoleLog(`[cue:display] lines=${lines.length} maxLen=${max} text=${JSON.stringify(text)}`)
 }
 
 const FRAME_BYTES = 10_000
@@ -120,8 +122,7 @@ let harnessApi: SimHarnessApi | null = null
 let pumping = false
 
 function fetchLog(method: string, url: string): void {
-  // eslint-disable-next-line no-console
-  console.log(`[cue:fetch] ${method} ${url}`)
+  rawConsoleLog(`[cue:fetch] ${method} ${url}`)
 }
 
 function chunkPayload(chunk: SimChunk, diarize: boolean): object {
@@ -140,6 +141,8 @@ function installFetchMock(): void {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     const method = init?.method ?? 'GET'
+    // Simulator bridge traffic (console forwarding, display, storage): pass straight through.
+    if (/^ipc:/i.test(url)) return originalFetch!(input, init)
     fetchLog(method, url)
     let parsed: URL
     try {
@@ -205,8 +208,7 @@ export function beginSimPump(sendFrame: (frame: Uint8Array, role: SpeakerRole) =
     stopPump()
     const id = SIM_SCENARIOS[scenarioIndex]?.id ?? '?'
     log(`pump done chunks=${rolesList.length} suggests=${suggestCount}`)
-    // eslint-disable-next-line no-console
-    console.log(`[cue:sim] scenario-complete id=${id} suggests=${suggestCount}`)
+    rawConsoleLog(`[cue:sim] scenario-complete id=${id} suggests=${suggestCount}`)
   }
   const tick = () => {
     if (i >= rolesList.length) {
@@ -243,8 +245,7 @@ async function prepareScenario(index: number): Promise<SimScenario> {
   roleQueue = scenario.chunks.map(name => [...SIM_CHUNKS[name].roles] as SpeakerRole[])
   if (harnessApi) await harnessApi.applyQuestionSettings(scenario.settings)
   log(`scenario=${scenario.id} labels=${scenario.settings.speakerLabels} othersOnly=${scenario.settings.othersOnly} chunks=${scenario.chunks.join(',')}`)
-  // eslint-disable-next-line no-console
-  console.log(`[cue:sim] expect ${JSON.stringify(scenario.expect ?? {})}`)
+  rawConsoleLog(`[cue:sim] expect ${JSON.stringify(scenario.expect ?? {})}`)
   return scenario
 }
 
@@ -257,58 +258,55 @@ export async function onSimSessionEnded(): Promise<void> {
     return
   }
   log('all scenarios finished')
-  // eslint-disable-next-line no-console
-  console.log('[cue:sim] all-scenarios-done')
-  // Scenario e: persist labels on, reload, then off.
-  await harnessApi.even.setStorage(PHASE_KEY, 'verify-on')
-  await harnessApi.applyQuestionSettings({ speakerLabels: true, othersOnly: false })
+  rawConsoleLog('[cue:sim] all-scenarios-done')
+  // Scenario e: persist labels on, re-hydrate from storage as a fresh launch
+  // would, then persist off and re-hydrate again. A real location.reload()
+  // cannot be used: after a reload the simulator never answers
+  // createStartUpPageContainer, so bootstrap hangs on "Loading..".
   await harnessApi.even.setStorage(
     'cue:questions:v1',
     JSON.stringify({ speakerLabels: true, othersOnly: false }),
   )
-  log('persisting speakerLabels=true; reloading')
-  // eslint-disable-next-line no-console
-  console.log('[cue:sim] persisting speakerLabels=true')
-  window.setTimeout(() => { location.reload() }, 200)
+  log('persisting speakerLabels=true')
+  rawConsoleLog('[cue:sim] persisting speakerLabels=true')
+  const on = await rehydrateQuestionSettings(harnessApi)
+  if (!on.speakerLabels) {
+    log('settings round-trip FAILED: expected labels on after re-hydrate')
+    rawConsoleLog('[cue:sim] settings-roundtrip-fail expected=true')
+  }
+  await harnessApi.even.setStorage(
+    'cue:questions:v1',
+    JSON.stringify({ speakerLabels: false, othersOnly: false }),
+  )
+  log('persisting speakerLabels=false')
+  rawConsoleLog('[cue:sim] persisting speakerLabels=false')
+  const off = await rehydrateQuestionSettings(harnessApi)
+  if (off.speakerLabels) {
+    log('settings round-trip FAILED: expected labels off after re-hydrate')
+    rawConsoleLog('[cue:sim] settings-roundtrip-fail expected=false')
+  } else if (on.speakerLabels) {
+    rawConsoleLog('[cue:sim] settings-roundtrip-ok')
+  }
 }
 
-async function handleSettingsPhase(api: SimHarnessApi): Promise<boolean> {
-  const phase = await api.even.getStorage(PHASE_KEY)
-  const hydrated = api.readQuestionSettings()
-  // eslint-disable-next-line no-console
-  console.log(`[cue:sim] hydrated speakerLabels=${hydrated.speakerLabels} othersOnly=${hydrated.othersOnly}`)
-
-  if (phase === 'verify-on') {
-    if (!hydrated.speakerLabels) {
-      log('settings round-trip FAILED: expected labels on after reload')
-      // eslint-disable-next-line no-console
-      console.log('[cue:sim] settings-roundtrip-fail expected=true')
-    }
-    await api.even.setStorage(PHASE_KEY, 'verify-off')
-    await api.applyQuestionSettings({ speakerLabels: false, othersOnly: false })
-    await api.even.setStorage(
-      'cue:questions:v1',
-      JSON.stringify({ speakerLabels: false, othersOnly: false }),
-    )
-    log('persisting speakerLabels=false; reloading')
-    // eslint-disable-next-line no-console
-    console.log('[cue:sim] persisting speakerLabels=false')
-    window.setTimeout(() => { location.reload() }, 200)
-    return true
-  }
-  if (phase === 'verify-off') {
-    if (hydrated.speakerLabels) {
-      log('settings round-trip FAILED: expected labels off after reload')
-      // eslint-disable-next-line no-console
-      console.log('[cue:sim] settings-roundtrip-fail expected=false')
-    } else {
-      // eslint-disable-next-line no-console
-      console.log('[cue:sim] settings-roundtrip-ok')
-    }
-    await api.even.setStorage(PHASE_KEY, '')
-    return true
-  }
-  return false
+/**
+ * Re-read cue:questions:v1 from Even storage and apply it exactly the way
+ * main.ts bootstrap hydrates the checkboxes on launch (speakerLabels === true).
+ */
+async function rehydrateQuestionSettings(
+  api: SimHarnessApi,
+): Promise<{ speakerLabels: boolean; othersOnly: boolean }> {
+  let q: { speakerLabels?: unknown; othersOnly?: unknown } = {}
+  try {
+    q = JSON.parse((await api.even.getStorage('cue:questions:v1')) || '{}')
+  } catch { /* malformed -> defaults */ }
+  // Clear the in-memory values first so a stale checkbox cannot pass the check.
+  await api.applyQuestionSettings({ speakerLabels: false, othersOnly: false })
+  const hydrated = { speakerLabels: q.speakerLabels === true, othersOnly: q.othersOnly === true }
+  await api.applyQuestionSettings(hydrated)
+  const read = api.readQuestionSettings()
+  rawConsoleLog(`[cue:sim] hydrated speakerLabels=${read.speakerLabels} othersOnly=${read.othersOnly}`)
+  return read
 }
 
 export async function installSimHarness(api: SimHarnessApi): Promise<void> {
@@ -323,9 +321,9 @@ export async function installSimHarness(api: SimHarnessApi): Promise<void> {
   api.rebuildTransport(SIM_WORKER_URL, SIM_WORKER_TOKEN)
 
   log(`ready worker=${SIM_WORKER_URL}`)
+  const boot = api.readQuestionSettings()
+  rawConsoleLog(`[cue:sim] hydrated speakerLabels=${boot.speakerLabels} othersOnly=${boot.othersOnly}`)
 
-  const inPhase = await handleSettingsPhase(api)
-  if (inPhase) return
 
   scenarioIndex = 0
   await prepareScenario(0)
