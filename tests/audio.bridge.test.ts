@@ -106,6 +106,8 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
 interface FakeFetchOpts {
   /** Per-call utterances to return in order. After exhausted, returns text-only. */
   utterancesQueue?: Array<Array<{ speaker: number; text: string; confidence?: number; start?: number; end?: number }>>
+  /** Optional Deepgram word timings, parallel to utterancesQueue. */
+  wordsQueue?: Array<Array<{ word: string; start: number; end: number }>>
   /** Suggestions to return on /suggest. Defaults to a static triple. */
   suggestions?: string[]
   /** Captures every transcribe + suggest call so tests can assert. */
@@ -114,6 +116,7 @@ interface FakeFetchOpts {
 
 function installFakeFetch(opts: FakeFetchOpts): void {
   const transcribeQueue = opts.utterancesQueue ? [...opts.utterancesQueue] : []
+  const wordsQueue = opts.wordsQueue ? [...opts.wordsQueue] : []
   const suggestions = opts.suggestions ?? ['Ask follow-up.', 'Mirror back.', 'Pivot to next topic.']
   globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString()
@@ -127,12 +130,14 @@ function installFakeFetch(opts: FakeFetchOpts): void {
       const bytes = body ? body.size : 0
       opts.calls?.push({ url, method, bytes })
       const utts = transcribeQueue.shift() ?? []
+      const words = wordsQueue.shift()
       const joined = utts.map(u => u.text).join(' ').trim()
       return new Response(
         JSON.stringify({
           ok: true,
           text: joined || 'sample transcript',
           utterances: utts.map(u => ({ ...u, confidence: u.confidence ?? 0.9 })),
+          ...(words ? { words } : {}),
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       )
@@ -194,6 +199,7 @@ afterEach(() => {
 
 // CHUNK_BYTES from transport.ts: 16000 sample-rate × 2 bytes × 2.5s = 80_000.
 const CHUNK_BYTES = 80_000
+const isTranscribe = (url: string) => new URL(url).pathname === '/transcribe'
 
 describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
   it('shows a soft cap on the glasses and phone without stopping live requests', async () => {
@@ -219,7 +225,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     expect(fake.micActive()).toBe(true)
     fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
     await vi.advanceTimersByTimeAsync(5000)
-    expect(calls!.filter(c => c.url.endsWith('/transcribe'))).toHaveLength(2)
+    expect(calls!.filter(c => isTranscribe(c.url))).toHaveLength(2)
     expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(2)
     fake.invokeTap('glasses')
     await vi.advanceTimersByTimeAsync(100)
@@ -272,12 +278,13 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     // 100KB > CHUNK_BYTES (80KB), so the threshold-flush fires once.
     fake.pumpFrames(10, 10_000)
     await new Promise(r => setTimeout(r, 50))
-    const transcribeCalls = calls!.filter(c => c.url.endsWith('/transcribe'))
+    const transcribeCalls = calls!.filter(c => isTranscribe(c.url))
     expect(transcribeCalls).toHaveLength(1)
     expect(transcribeCalls[0]!.bytes).toBeGreaterThanOrEqual(CHUNK_BYTES)
+    expect(transcribeCalls[0]!.url).toContain('diarize=0')
   })
 
-  it('renders [A]/[B] labels for two-speaker utterances', async () => {
+  it('renders [S1]/[S2] labels when Deepgram speaker labels are enabled', async () => {
     installFakeFetch({
       utterancesQueue: [
         [
@@ -290,6 +297,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       'cue:privacy-agreed:v1': '1',
       'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
+      'cue:questions:v1': JSON.stringify({ speakerLabels: true }),
     })
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 50))
@@ -299,6 +307,22 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     const out = fake.lastRender()
     expect(out).toMatch(/\[S1\] how was your day/)
     expect(out).toMatch(/\[S2\] pretty good/)
+  })
+
+  it('omits Deepgram labels by default', async () => {
+    installFakeFetch({
+      utterancesQueue: [[{ speaker: 0, text: 'how was your day' }, { speaker: 1, text: 'pretty good' }]],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+    })
+    fake.invokeTap('glasses')
+    await new Promise(r => setTimeout(r, 50))
+    fake.pumpFrames(10, 10_000)
+    await new Promise(r => setTimeout(r, 80))
+    expect(fake.lastRender()).not.toMatch(/\[S[12]\]/)
   })
 
   // Frames pumped without a role are untagged, as on the phone mic, so the
@@ -319,6 +343,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '0',  // I am speaker A
+      'cue:questions:v1': JSON.stringify({ speakerLabels: true }),
     })
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 50))
@@ -359,12 +384,12 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     // happens, but trailing flush on mic-off should send it.
     fake.pumpFrames(2, 10_000)
     await new Promise(r => setTimeout(r, 30))
-    const before = calls!.filter(c => c.url.endsWith('/transcribe')).length
+    const before = calls!.filter(c => isTranscribe(c.url)).length
     expect(before).toBe(0) // no auto-flush yet
     // Tap again — mic off → trailing flush.
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 80))
-    const after = calls!.filter(c => c.url.endsWith('/transcribe')).length
+    const after = calls!.filter(c => isTranscribe(c.url)).length
     expect(after).toBe(1)
   })
 
@@ -385,6 +410,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '-1',  // picker unset: only the tag can say who is who
+      'cue:questions:v1': JSON.stringify({ speakerLabels: true }),
     })
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 50))
@@ -419,6 +445,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '0',  // picker says A is me: wrong for chunk 1
+      'cue:questions:v1': JSON.stringify({ speakerLabels: true }),
     })
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 50))
@@ -449,6 +476,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       'cue:worker-token:v1': 'test-bearer',
       'cue:wearer-speaker-id:v1': '-1',
       'cue:auto-wearer:v1': '0',
+      'cue:questions:v1': JSON.stringify({ speakerLabels: true }),
     })
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 50))
@@ -505,6 +533,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       'cue:worker-token:v1': 'test-bearer',
       'cue:calibrating:v1': '1',  // user just tapped Calibrate me
       'cue:wearer-speaker-id:v1': '-1', // none yet
+      'cue:questions:v1': JSON.stringify({ speakerLabels: true }),
     })
     fake.invokeTap('glasses')
     await new Promise(r => setTimeout(r, 50))
@@ -515,5 +544,40 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     expect(fake.lastRender()).toMatch(/\[S2 \(you\)\] this is me speaking/)
     // And the wearer-speaker-id should have been persisted.
     expect(await fake.runtime.getStorage('cue:wearer-speaker-id:v1')).toBe('1')
+  })
+
+  it('others-only drops self-tagged words before question detection, with full-text fallback', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({
+      calls,
+      utterancesQueue: [
+        [{ speaker: 0, text: 'I think what time is the meeting?', start: 0.1, end: 2.3 }],
+      ],
+      wordsQueue: [[
+        { word: 'I', start: 0.1, end: 0.3 },
+        { word: 'think', start: 0.35, end: 0.7 },
+        { word: 'what', start: 1.0, end: 1.2 },
+        { word: 'time', start: 1.25, end: 1.5 },
+        { word: 'is', start: 1.55, end: 1.7 },
+        { word: 'the', start: 1.75, end: 1.9 },
+        { word: 'meeting?', start: 1.95, end: 2.3 },
+      ]],
+    })
+    await bootMocked({
+      'cue:privacy-agreed:v1': '1',
+      'cue:worker-url:v1': 'https://cue-worker.tullaipsu.workers.dev',
+      'cue:worker-token:v1': 'test-bearer',
+      'cue:questions:v1': JSON.stringify({ othersOnly: true, speakerLabels: false }),
+    })
+    fake.invokeTap('glasses')
+    await vi.waitFor(() => expect(fake.micActive()).toBe(true))
+    // First ~800 ms self (covers "I think"), rest other (the question).
+    fake.pumpFrames(3, 10_000, 'self')
+    fake.pumpFrames(5, 10_000, 'other')
+    await vi.waitFor(() => expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(1))
+    expect(calls!.find(c => c.url.endsWith('/suggest'))?.body).toMatchObject({
+      transcript: expect.stringMatching(/what time is the meeting/i),
+    })
+    expect(JSON.stringify(calls!.find(c => c.url.endsWith('/suggest'))?.body)).not.toMatch(/"I think/)
   })
 })

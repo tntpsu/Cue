@@ -120,11 +120,22 @@ async function handleTranscribe(request: Request, env: Env): Promise<Response> {
   }
   const json = (await dgRes.json()) as {
     results?: {
-      channels?: Array<{ alternatives?: Array<{ transcript?: string; words?: Array<{ word?: string; speaker?: number; confidence?: number }> }> }>
+      channels?: Array<{ alternatives?: Array<{
+        transcript?: string
+        words?: Array<{
+          word?: string
+          punctuated_word?: string
+          start?: number
+          end?: number
+          speaker?: number
+          confidence?: number
+        }>
+      }> }>
       utterances?: Array<{ start?: number; end?: number; speaker?: number; transcript?: string; confidence?: number }>
     }
   }
-  const text = (json.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim()
+  const alt = json.results?.channels?.[0]?.alternatives?.[0]
+  const text = (alt?.transcript ?? '').trim()
   // Per-speaker utterances. Each is a turn — same speaker until they
   // stop. Plugin uses these to show speaker labels and to exclude the
   // wearer's own speech from the suggestion-prompt context.
@@ -137,7 +148,16 @@ async function handleTranscribe(request: Request, env: Env): Promise<Response> {
       end: typeof u.end === 'number' ? u.end : undefined,
     }))
     .filter(u => u.text.length > 0)
-  return jsonResponse(200, { ok: true, text, utterances, diarized: diarize })
+  // Word timings let the plugin drop self-tagged words in others-only mode
+  // (HandsFree-style filter). Older Workers omit words; Cue then skips the filter.
+  const words = (alt?.words ?? [])
+    .map(w => ({
+      word: (typeof w.punctuated_word === 'string' ? w.punctuated_word : w.word) ?? '',
+      start: typeof w.start === 'number' ? w.start : undefined,
+      end: typeof w.end === 'number' ? w.end : undefined,
+    }))
+    .filter(w => w.word.length > 0 && typeof w.start === 'number' && typeof w.end === 'number')
+  return jsonResponse(200, { ok: true, text, utterances, words, diarized: diarize })
 }
 
 function corsHeaders(): Record<string, string> {

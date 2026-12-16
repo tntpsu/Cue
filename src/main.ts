@@ -54,13 +54,13 @@ import { exportMetrics, SessionMetrics } from './metrics'
 import { costLimitReached, formatCost, parseCostCap } from './cost-cap'
 import { CLASSIFIER_PROMPT, classifierAnswer, isQuestion, questionScore, type QuestionSensitivity } from './questions'
 import { ANSWER_DETAIL, displayFrame, displayRows, isAnswerDetail, type AnswerDetail } from './detail'
+import { captionSpeakerTag, chooseQuestionText } from './speaker-filter'
 import {
   appendTurn,
   batteryHeaderSuffix,
   DEFAULT_TRIGGER,
   pruneTurns,
   shouldRequestSuggestion,
-  speakerLabel,
   trimToSentences,
   wrapWords,
   type ConversationTurn,
@@ -597,14 +597,14 @@ function renderGlasses(): string {
   if (cost) lines.push(cost)
   if (transportAlert) lines.push(`ERR ${transportAlert}`)
   if (glassesNotice) lines.push(glassesNotice)
-  // v0.4.0: render up to MAX_DISPLAYED_TURNS of the rolling conversation
-  // with [A]/[B] speaker labels. Wearer's turns marked "(you)" so the
-  // user knows we're filtering them from the suggestion context.
+  // Rolling conversation: short [S1]/[S2] tags when labels are on (chunk-
+  // local; new turn on speaker change so mid-line switches stay readable).
+  // Wearer's turns marked "(you)" when attributed.
   pruneTurns(conversation, Date.now())
   const recent = conversation.slice(-MAX_DISPLAYED_TURNS)
   if (recent.length > 0) {
     for (const turn of recent) {
-      const label = turn.label === undefined ? speakerLabel(turn.speaker) : turn.label
+      const label = turn.label === undefined ? null : turn.label
       const prefix = label ? `[${label}${turn.wearer ? ' (you)' : ''}] ` : turn.wearer ? '[ME] ' : ''
       lines.push(trunc(prefix + turn.text, 76))
     }
@@ -964,26 +964,36 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   })
 
   // Deepgram numbers speakers within each batch; don't merge across batches.
+  // Short S1–S9 tags; speaker change starts a new turn (no mid-line merge).
   for (const t of turns) {
-    const label = sessionSpeakerLabels ? `S${t.speaker + 1}` : sessionOthersOnly && t.other ? 'OTHER' : null
+    const label = sessionSpeakerLabels
+      ? captionSpeakerTag(t.speaker)
+      : sessionOthersOnly && t.other ? 'OTHER' : null
     appendTurn(conversation, t.speaker, t.text, Date.now(), t.wearer, undefined, label)
   }
 
   // Build the rolling LLM-context buffer EXCLUDING the wearer's lines
   // (so suggestions are responses TO the other person, not echoes of
-  // what the wearer just said).
+  // what the wearer just said). In others-only mode, prefer word-level
+  // drop-self (HandsFree adapted) before question detection, with
+  // full-text fallback when the filtered remnant does not parse.
   if (e.isFinal) {
     const otherLines = turns
       .filter(t => sessionOthersOnly ? t.other : !t.wearer)
       .map(t => t.text)
       .join(' ')
     if (otherLines.trim().length > 0) {
-      liveTranscript = trimToSentences(`${liveTranscript} ${otherLines}`, TRANSCRIPT_WINDOW_CHARS)
-      lastChunkText = otherLines
+      const sensitivity = selectedSensitivity()
+      const forQuestion = sessionOthersOnly
+        ? chooseQuestionText(otherLines, e.words, e.roles ?? [], sensitivity)
+        : { text: otherLines, fallback: false, filtered: false, dropped: 0, kept: 0, full: otherLines }
+      const contextText = forQuestion.text
+      liveTranscript = trimToSentences(`${liveTranscript} ${contextText}`, TRANSCRIPT_WINDOW_CHARS)
+      lastChunkText = contextText
       lastChunkAt = Date.now()
       transcriptRevision += 1
-      questionText = otherLines.slice(-500)
-      candidateQuestion = isQuestion(questionText, selectedSensitivity())
+      questionText = contextText.slice(-500)
+      candidateQuestion = isQuestion(questionText, sensitivity)
       if (candidateQuestion && metrics) metrics.questionsDetected++
     }
     // Idle auto-pause is "any speech," not "other-only" — we don't want
@@ -1209,9 +1219,9 @@ questionPanel.innerHTML = `
   <label><input id="question-classifier" type="checkbox"> Ask the AI about borderline questions (extra paid calls)</label>
   <label>Answer detail <select id="answer-detail"><option value="">Coach defaults</option>
   <option value="short">Short</option><option value="medium">Medium</option><option value="detailed">Detailed</option></select></label>
-  <br><label><input id="speaker-labels" type="checkbox" checked> Deepgram speaker labels (S1/S2; labels can reset between audio chunks)</label><br>
+  <br><label><input id="speaker-labels" type="checkbox"> Deepgram speaker labels (S1/S2; off by default; labels can reset between audio chunks)</label><br>
   <label><input id="others-only" type="checkbox"> Only answer questions from confirmed other speakers</label>
-  <p>Speaker changes apply to the next session. Without reliable G2 speaker tags, confirmed-other mode skips the question.</p>
+  <p>Speaker changes apply to the next session. Confirmed-other mode needs timed G2 <code>other</code> tags; it drops self-tagged words before question detection (full text fallback if the remnant does not parse). Untagged / phone-mic speech is skipped.</p>
 `
 metricsPanel.after(questionPanel)
 const questionOnly = questionPanel.querySelector<HTMLInputElement>('#question-only')!
@@ -1418,7 +1428,7 @@ async function bootstrap(): Promise<void> {
       if (q.sensitivity === 'low' || q.sensitivity === 'high') questionSensitivity.value = q.sensitivity
       answerDetail = isAnswerDetail(q.detail) ? q.detail : null
       answerDetailInput.value = answerDetail ?? ''
-      speakerLabels.checked = q.speakerLabels !== false
+      speakerLabels.checked = q.speakerLabels === true
       othersOnly.checked = q.othersOnly === true
     } catch { /* Malformed settings fall back to balanced, local detection. */ }
     try {
