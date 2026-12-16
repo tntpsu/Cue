@@ -4,22 +4,34 @@
 
 A multi-mode conversation coach for Even Realities G2 smart glasses. Listens to the conversation, surfaces 2-3 suggested responses on the display in real time. Pick a mode (Date / Argue calm / Sales close / Sting / Listen well / Interview / Trivia / Custom) to shape the suggestions. The app never speaks for you — it offers cues you say in your own voice.
 
-## Status: v0.8.6 (speaker labels)
+## Status: v0.8.8 (speakers + others-only filter)
 
-Add optional S1/S2 captions and a confirmed-other-speaker question filter; compare caption latency with labels on and off using the field checklist.
+Deepgram speaker labels (S1/S2) are **off by default** (enable in Question
+detection). Labels are short, chunk-local, and start a new caption turn on
+speaker change so mid-line switches stay readable. **Only answer questions
+from confirmed other speakers** still requires timed G2 `other` evidence;
+when word timings are available it also drops self-tagged words before
+question detection and falls back to the full other-lines text if the
+remnant does not parse (HandsFree v0.5.0 approach, direction flipped for
+Cue). Redeploy the Worker template for word timings + labels-off; older
+Workers may still charge for diarization and skip the word filter.
+
+Compare caption p50/p95 with labels on vs off via Session metrics export
+and `node scripts/caption-latency.mjs`, or see [FIELD_TEST.md](docs/FIELD_TEST.md).
+
+Show an estimated running session cost and optional warning on the phone and glasses.
 
 Choose Short, Medium or Detailed answer output in phone settings, or keep the existing coach defaults.
-
-Deepgram speaker labels (S1, S2) can be turned off for the next session.
-Labels reset each audio batch and do not identify people. **Only answer
-questions from confirmed other speakers** uses timed G2 audio tags instead
-of those labels and skips untagged speech (including phone fallback).
-Redeploy the Worker template before relying on the labels-off setting;
-older Workers may still request and charge for diarization.
 
 Use Question detection on the phone to enable question-only answers, adjust sensitivity, or opt into paid borderline classification.
 
 Measure caption and answer latency and export local session metrics as JSON or CSV. See [the field-test checklist](docs/FIELD_TEST.md).
+
+The phone and glasses show the live estimated USD cost (audio minutes and
+reported model tokens). Set an optional per-session cost warning in **Session
+metrics**, or leave it blank. Cue keeps listening and billing can continue
+after the warning. Rates are in [src/rates.ts](src/rates.ts); provider
+dashboards are authoritative. A partial estimate may be missing billable usage.
 
 Cue limits retries against slow transcription services and won't repeatedly
 answer the same transcript during silence. A lost mic stream prompts you to
@@ -61,7 +73,7 @@ If you've deployed the personal Worker (see `worker-template/README.md`) and pas
 | v0.5.0 | Bring your own keys. A "Your API keys" section in phone settings (LLM provider + key, Deepgram key) makes Cue call the providers directly from the plugin; keys live in the app's on-device storage and go only to those providers. `src/providers.ts` ports the Worker's WAV wrap, Deepgram batch call, prompt assembly and Anthropic/OpenAI calls; `transport.ts` runs either backend behind one chunking pipeline (keys win, then Worker, then mock). Whitelist carries the three provider origins. Packed with CLI 0.1.14 (`--sdk-ver` pinned to the installed SDK). |
 | v0.6.0 | SDK 0.0.16, simulator 0.9.5, CLI 0.2.0; floor Even app 2.2.10. Glasses mic via `AudioInputSource.Glasses` with phone-mic fallback. `speakerRole` tallied on the diagnostic overlay and gated behind the default-off "Skip my own voice" setting; the Deepgram speaker picker stays the fallback. `tests/sdk-floor.test.ts` refuses a pin below 0.0.16. |
 | v0.7.0 | Trivia mode: answers the question just asked (best answer, then runner-up). Per-mode `emphasizeFirstWord` / `dedupeSuggestions` flags replace the custom-mode special case; mock mode cycles only a mode's own entries when it has any. Sixth store screenshot. Tap-and-hold contextual menu (`src/menu.ts`): Switch to each mode, Calibrate me, Fresh topics; calibration now also prompts on the glasses. Overlay `dir` line tallies raw direction tag × speaker role. |
-| **v0.8.0** *(current)* | Wearer attribution from the Even speaker tag (`src/attribution.ts`): per-frame roles recorded as ms spans per chunk, Deepgram utterance timing mapped onto them, 60 % self over at least 300 ms tagged = you. Default on; picker + Calibrate me become the fallback for untagged utterances. Overlay `who` line. Worker returns utterance `start`/`end`. |
+| v0.8.0 | Wearer attribution from the Even speaker tag (`src/attribution.ts`): per-frame roles recorded as ms spans per chunk, Deepgram utterance timing mapped onto them, 60 % self over at least 300 ms tagged = you. Default on; picker + Calibrate me become the fallback for untagged utterances. Overlay `who` line. Worker returns utterance `start`/`end`. |
 
 ## How it works
 
@@ -108,6 +120,14 @@ If you've deployed the personal Worker (see `worker-template/README.md`) and pas
 | Ring double tap (mic on) | Request fresh topics (proactive — date / custom modes) |
 | Glasses double tap (mic on) | Exit app (also stops mic) |
 
+**R1 long-press / Even AI:** Cue does not bind a custom long-press handler.
+Tap-and-hold opens the firmware contextual menu (`menuObject` on the page).
+While Cue is running, an R1 (or glasses) long-press performs that in-feature
+menu action — it does **not** fire a customized "Wake Even AI" long-press
+from Even Settings → Gesture Customization. Wake Even AI from the ring still
+works on the Dashboard or with the display off (per Even's docs). Cue only
+uses ring **double-tap** (fresh topics); it does not collide with that.
+
 ## Development
 
 ```bash
@@ -119,7 +139,11 @@ npm run deploy       # build + pack
 npm test             # Vitest unit tests
 npm run test:watch   # Vitest watch mode
 npm run sim          # simulator on :9897 against the dev server
-npm run test:e2e     # simulator regression (needs dev + sim running)
+npm run test:e2e:ci  # mock UX + speaker e2e via scripts/simulator-ci.sh (macOS)
+npm run test:e2e     # mock UX then speakers (needs matching vite mode + sim)
+npm run test:e2e:speakers  # speaker fixtures only (`vite --mode simulator-test`)
+npm run caption-latency    # p50/p95 labels on vs off from fixture or export
+npm run test:coverage      # vitest coverage for speaker modules
 ```
 
 Test on real glasses via QR:
@@ -132,7 +156,7 @@ Test in simulator (the package is scoped and ships no `.bin`, so `npx evenhub-si
 npm run dev & npm run sim
 ```
 
-Upload a packed build (CLI 0.2.0, after a one-time `npx evenhub login` from a real Terminal):
+Upload a packed build (repo-pinned `@evenrealities/evenhub-cli` 0.3.1, after a one-time `npx evenhub login`):
 ```bash
 npx evenhub upload cue.ehpk -m "<changelog>"
 ```
@@ -145,22 +169,21 @@ npx evenhub upload cue.ehpk -m "<changelog>"
 | `src/even.ts` | Glasses bridge wrapper (text container, input routing, mic capture with glasses → phone fallback, speaker-role gate, battery) |
 | `src/audio-role.ts` | Pure speaker-role mapping, delivery rule and per-session frame tally |
 | `src/attribution.ts` | Pure who-spoke-this verdict: role spans × utterance timing → wearer / other / untagged, plus overlay counters |
+| `src/speaker-filter.ts` | HandsFree-adapted drop-self word filter + caption S1–S9 tags for others-only question text |
 | `src/transport.ts` | Chunked audio transport over the Worker or direct providers; records speaker-role spans per chunk |
 | `src/modes.ts` | Mode registry — id, label, glyph, system prompt, behavior flags |
 | `src/utterance.ts` | Pure heuristics — end-of-utterance trigger, sentence-aware trim, word wrap, battery glyph |
 | `src/mock.ts` | Mock-mode timer-driven canned suggestions (fallback when Worker unset) |
 | `src/storage.ts` | Native `setLocalStorage` wrapper for mode + privacy + Worker config |
 | `worker-template/` | Cloudflare Worker source — Deepgram + `/suggest` LLM bridge |
-| `tests/*.test.ts` | Vitest unit tests (146 passing) |
-| `scripts/regression.mjs` | Simulator-driven e2e flow check (mock-fallback path, 5/5) |
+| `tests/*.test.ts` | Vitest unit and fake-bridge integration tests |
+| `scripts/regression.mjs` | Simulator-driven e2e flow check in demo mode |
 
 ## Roadmap
 
-Full plan in `~/Documents/Pulse/ROADMAP.md` § "Plan: Cue". Remaining for v0.4+:
-- Worker-side dedupe of suggestions repeating the same advice
-- Retry/backoff on Deepgram or LLM rate-limit
-- Partial-transcript pulses if streaming-Deepgram path becomes viable on WKWebView
-- Phone-side IDLE_AUTO_PAUSE_MS setting (currently a 5-min hardcode)
+Start with the [field-test checklist](docs/FIELD_TEST.md). BLE reconnect and
+iOS lifecycle behavior need real hardware runs. Document retrieval and a
+production Even AI custom agent are not part of this release.
 
 ## Packaging note
 

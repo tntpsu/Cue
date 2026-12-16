@@ -31,6 +31,7 @@ import type { SpeakerRole } from './audio-role'
 import type { RoleSpan } from './attribution'
 import { usageOf, type TokenUsage } from './rates'
 import type { AnswerDetail } from './detail'
+import { parseWords, type TranscribedWord } from './speaker-filter'
 
 export interface TranscriptUtterance {
   speaker: number  // Deepgram-assigned speaker id (0, 1, 2, ...), numbered afresh in every chunk
@@ -52,6 +53,9 @@ export interface TranscriptEvent {
   // v0.8.0: the Even speaker-role tag of every frame in the chunk, as
   // ms spans, so attribution.ts can say who spoke each utterance.
   roles: RoleSpan[]
+  // Per-word timing when the backend returns Deepgram words[] (needed for
+  // the HandsFree-style self-word filter in others-only mode).
+  words?: TranscribedWord[]
   chunkMs: number
   capturedAt?: number
 }
@@ -130,7 +134,7 @@ interface TransportBackend {
   /** Reachability check before a session; throws with a user-readable message. */
   probe(): Promise<void>
   transcribe(chunk: Uint8Array, diarize: boolean): Promise<
-    | { ok: true; text: string; utterances: TranscriptUtterance[]; diarized?: boolean }
+    | { ok: true; text: string; utterances: TranscriptUtterance[]; words?: TranscribedWord[]; diarized?: boolean }
     | { ok: false; status: number | null; error: string }
   >
   suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[]; detail?: AnswerDetail }):
@@ -185,6 +189,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         text?: string
         error?: string
         diarized?: boolean
+        words?: unknown
         utterances?: Array<{ speaker?: number; text?: string; confidence?: number; start?: number; end?: number }>
       }
       if (!json.ok) return { ok: false, status: resp.status, error: 'Worker transcription failed.' }
@@ -196,7 +201,14 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           ...secondsToMs(u.start, u.end),
         }))
         .filter(u => u.text.length > 0)
-      return { ok: true, text: (json.text ?? '').trim(), utterances, diarized: json.diarized !== false }
+      const words = parseWords(json.words)
+      return {
+        ok: true,
+        text: (json.text ?? '').trim(),
+        utterances,
+        ...(words ? { words } : {}),
+        diarized: json.diarized !== false,
+      }
     },
     async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
       const ctrl = new AbortController()
@@ -365,7 +377,16 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
         status: 200, ms: Date.now() - startedAt, ok: true, bytes: chunk.byteLength,
       })
       if (result.text && onTranscriptCb) {
-        onTranscriptCb({ type: 'transcript', text: result.text, isFinal: true, utterances: result.utterances, roles, chunkMs, capturedAt })
+        onTranscriptCb({
+          type: 'transcript',
+          text: result.text,
+          isFinal: true,
+          utterances: result.utterances,
+          roles,
+          chunkMs,
+          capturedAt,
+          ...(result.words ? { words: result.words } : {}),
+        })
       }
     } catch {
       // Backends return errors rather than throwing; this is the last line

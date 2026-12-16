@@ -51,19 +51,29 @@ import {
 import { createBestTransport, setTransportLogger, type CueFetchLog, type CueTransport, type TranscriptEvent } from './transport'
 import { isAllowedWorker, validateDirectKeys, WORKER_ORIGINS } from './setup'
 import { exportMetrics, SessionMetrics } from './metrics'
+import { costLimitReached, formatCost, parseCostCap } from './cost-cap'
 import { CLASSIFIER_PROMPT, classifierAnswer, isQuestion, questionScore, type QuestionSensitivity } from './questions'
 import { ANSWER_DETAIL, displayFrame, displayRows, isAnswerDetail, type AnswerDetail } from './detail'
+import { captionSpeakerTag, chooseQuestionText } from './speaker-filter'
 import {
   appendTurn,
   batteryHeaderSuffix,
   DEFAULT_TRIGGER,
   pruneTurns,
   shouldRequestSuggestion,
-  speakerLabel,
   trimToSentences,
   wrapWords,
   type ConversationTurn,
 } from './utterance'
+
+// simulator-test only — dynamic so production builds drop the fixtures.
+type SimHarness = typeof import('./sim-harness')
+let sim: SimHarness | null = null
+async function loadSimHarness(): Promise<SimHarness | null> {
+  if (import.meta.env.MODE !== 'simulator-test') return null
+  sim ??= await import('./sim-harness')
+  return sim
+}
 
 // --- module state ---
 
@@ -105,6 +115,8 @@ let lastAudioAt = 0
 let audioFramesSeen = 0
 let sessionSpeakerLabels = false
 let sessionOthersOnly = false
+let sessionCostCap: number | null = null
+let capReached = false
 let isRealMode = false // true when transport.ready (provider keys or Worker configured)
 // v0.5.0: provider keys from phone settings. Hydrated at bootstrap; the
 // transport is rebuilt from these + the Worker fields whenever either changes.
@@ -590,15 +602,18 @@ function renderGlasses(): string {
   }
   // Live view.
   const lines: string[] = [header, '']
+  const cost = renderSessionCost()
+  if (cost) lines.push(cost)
+  if (transportAlert) lines.push(`ERR ${transportAlert}`)
   if (glassesNotice) lines.push(glassesNotice)
-  // v0.4.0: render up to MAX_DISPLAYED_TURNS of the rolling conversation
-  // with [A]/[B] speaker labels. Wearer's turns marked "(you)" so the
-  // user knows we're filtering them from the suggestion context.
+  // Rolling conversation: short [S1]/[S2] tags when labels are on (chunk-
+  // local; new turn on speaker change so mid-line switches stay readable).
+  // Wearer's turns marked "(you)" when attributed.
   pruneTurns(conversation, Date.now())
   const recent = conversation.slice(-MAX_DISPLAYED_TURNS)
   if (recent.length > 0) {
     for (const turn of recent) {
-      const label = turn.label === undefined ? speakerLabel(turn.speaker) : turn.label
+      const label = turn.label === undefined ? null : turn.label
       const prefix = label ? `[${label}${turn.wearer ? ' (you)' : ''}] ` : turn.wearer ? '[ME] ' : ''
       lines.push(trunc(prefix + turn.text, 76))
     }
@@ -607,15 +622,6 @@ function renderGlasses(): string {
     lines.push(trunc(lastTranscript, 100))
   } else {
     lines.push(proactiveActive ? 'Fresh topics:' : 'Listening…')
-  }
-  // Transport failure banner. Deliberately NOT gated on showDebugOverlay:
-  // this is the difference between "nobody is talking" and "your key expired",
-  // and the wearer cannot tell those apart from the display alone.
-  if (transportAlert) {
-    // Plain ASCII on purpose: '⚠' (U+26A0) measures 4px in the firmware font,
-    // i.e. it is missing and would draw as a box — the very bug this banner
-    // exists to make visible.
-    lines.push(`ERR ${transportAlert}`)
   }
   // Diagnostic stats — gated on showDebugOverlay. Default OFF; toggle
   // on via phone-side "Show diagnostic overlay on glasses." Same info
@@ -664,9 +670,31 @@ async function paint(force = false, onAck?: () => void): Promise<void> {
   // eslint-disable-next-line no-console
   console.log(`[cue:state] mode=${currentMode} mic=${micOn ? 'on' : 'off'} stage=${tag} suggestions=${suggestions.length}`)
   const raw = renderGlasses()
-  void even.render(answerDetail ? displayFrame(raw.split('\n')) : raw, force, onAck).catch(() => {
+  const framed = answerDetail ? displayFrame(raw.split('\n')) : raw
+  // simulator-test: log the exact payload handed to the serializing bridge wrapper
+  sim?.logSimDisplay(framed)
+  void even.render(framed, force, onAck).catch(() => {
     status.textContent = 'Display unavailable. Reopen Cue if it does not recover.'
   })
+}
+
+function updateBillingStats(active: CueTransport | null, session: SessionMetrics): void {
+  const stats = active?.stats()
+  session.audioMinutes = (stats?.audioMs ?? 0) / 60_000
+  session.diarizedMinutes = (stats?.diarizedMs ?? 0) / 60_000
+  session.sttRequests = stats?.chunksFlushed ?? 0
+  session.sttFailures = session.sttRequests - (stats?.chunksOk ?? 0)
+}
+
+function renderSessionCost(): string | undefined {
+  if (!sessionTransport || !metrics) return
+  updateBillingStats(sessionTransport, metrics)
+  const usd = metrics.estimatedUsd()
+  const amount = formatCost(usd, metrics.estimateIncomplete())
+  capReached ||= costLimitReached(usd, sessionCostCap)
+  const label = capReached ? `Cost cap reached: ${amount}` : `Cost: ${amount}`
+  if (metricsCostLive.textContent !== label) metricsCostLive.textContent = label
+  return label
 }
 
 // --- mock-mode driver ---
@@ -735,6 +763,9 @@ async function toggleMic(): Promise<void> {
     questionText = ''
     sessionOthersOnly = othersOnly.checked
     sessionSpeakerLabels = speakerLabels.checked
+    sessionCostCap = costCap
+    capReached = false
+    metricsCostLive.textContent = 'No live session.'
     suggestionInFlight = false
     // User re-engaged after auto-pause — clear the stale notice.
     autoPausedReason = ''
@@ -768,21 +799,20 @@ async function stopSession(): Promise<void> {
   sessionId += 1
   stopMockTimer()
   stopMicTick()
+  sim?.endSimPump()
   const active = sessionTransport
   if (active) await Promise.all([even?.stopMic(), active.endMicSession()])
   sessionTransport = null
   if (metrics) {
-    const stats = active?.stats()
-    metrics.audioMinutes = (stats?.audioMs ?? 0) / 60_000
-    metrics.diarizedMinutes = (stats?.diarizedMs ?? 0) / 60_000
-    metrics.sttRequests = stats?.chunksFlushed ?? 0
-    metrics.sttFailures = metrics.sttRequests - (stats?.chunksOk ?? 0)
+    updateBillingStats(active, metrics)
     const failures = (even?.getDisplayFailures?.() ?? 0) - displayFailuresAtStart
     const record = metrics.snapshot(failures, metricsTranscript.checked ? liveTranscript : '', currentMode, endedAt)
+    const amount = formatCost(record.estimatedUsd, record.estimateIncomplete)
+    if (active) metricsCostLive.textContent = `Last session: ${amount}`
     metrics = null
     try {
       await saveMetrics(record)
-      if (metricsSummary.checked) setGlassesNotice(`Session: ${Math.round(record.durationMs / 60_000)} min | ${record.llmRequests} replies requested`, 6500)
+      if (metricsSummary.checked) setGlassesNotice(`Session: ${Math.round(record.durationMs / 60_000)} min | ${active ? amount : 'demo'}`, 6500)
     } catch {
       setGlassesNotice('Session metrics could not be saved.', 6000)
     }
@@ -796,6 +826,7 @@ async function stopSession(): Promise<void> {
   }
   sessionStartedAt = 0
   await paint()
+  if (sim) await sim.onSimSessionEnded()
 }
 
 function startMicTick(): void {
@@ -880,14 +911,30 @@ async function startRealSession(active: CueTransport): Promise<void> {
   }
   // Ask the SDK to start the mic. PCM frames flow into transport via
   // sendAudioFrame; transport buffers and POSTs every CHUNK_MS.
-  const ok = await even.startMic((frame, role) => {
-    if (micOn) active.sendAudioFrame(frame, role)
-  }, { dropSelf: dropSelfAudio })
+  // simulator-test: the simulator never answers bridge.audioControl(true), so
+  // awaiting it would hang the session. Fixture frames are pumped straight into
+  // the transport below, so the hardware mic is not needed in that mode.
+  const ok = sim
+    ? true
+    : await even.startMic((frame, role) => {
+        if (micOn) active.sendAudioFrame(frame, role)
+      }, { dropSelf: dropSelfAudio })
   if (!ok) {
     await stopSession()
     setGlassesNotice('Mic unavailable. Check permissions.', 6000)
     await paint()
     return
+  }
+  // simulator-test: pump fixture PCM + speakerRole through the same path
+  // (not a bypass). Real glasses audio is unused in that mode.
+  if (sim) {
+    sim.beginSimPump((frame, role) => {
+      if (micOn) {
+        audioFramesSeen += 1
+        lastAudioAt = Date.now()
+        active.sendAudioFrame(frame, role)
+      }
+    })
   }
   lastAudioAt = Date.now()
   audioFramesSeen = 0
@@ -947,26 +994,36 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   })
 
   // Deepgram numbers speakers within each batch; don't merge across batches.
+  // Short S1–S9 tags; speaker change starts a new turn (no mid-line merge).
   for (const t of turns) {
-    const label = sessionSpeakerLabels ? `S${t.speaker + 1}` : sessionOthersOnly && t.other ? 'OTHER' : null
+    const label = sessionSpeakerLabels
+      ? captionSpeakerTag(t.speaker)
+      : sessionOthersOnly && t.other ? 'OTHER' : null
     appendTurn(conversation, t.speaker, t.text, Date.now(), t.wearer, undefined, label)
   }
 
   // Build the rolling LLM-context buffer EXCLUDING the wearer's lines
   // (so suggestions are responses TO the other person, not echoes of
-  // what the wearer just said).
+  // what the wearer just said). In others-only mode, prefer word-level
+  // drop-self (HandsFree adapted) before question detection, with
+  // full-text fallback when the filtered remnant does not parse.
   if (e.isFinal) {
     const otherLines = turns
       .filter(t => sessionOthersOnly ? t.other : !t.wearer)
       .map(t => t.text)
       .join(' ')
     if (otherLines.trim().length > 0) {
-      liveTranscript = trimToSentences(`${liveTranscript} ${otherLines}`, TRANSCRIPT_WINDOW_CHARS)
-      lastChunkText = otherLines
+      const sensitivity = selectedSensitivity()
+      const forQuestion = sessionOthersOnly
+        ? chooseQuestionText(otherLines, e.words, e.roles ?? [], sensitivity)
+        : { text: otherLines, fallback: false, filtered: false, dropped: 0, kept: 0, full: otherLines }
+      const contextText = forQuestion.text
+      liveTranscript = trimToSentences(`${liveTranscript} ${contextText}`, TRANSCRIPT_WINDOW_CHARS)
+      lastChunkText = contextText
       lastChunkAt = Date.now()
       transcriptRevision += 1
-      questionText = otherLines.slice(-500)
-      candidateQuestion = isQuestion(questionText, selectedSensitivity())
+      questionText = contextText.slice(-500)
+      candidateQuestion = isQuestion(questionText, sensitivity)
       if (candidateQuestion && metrics) metrics.questionsDetected++
     }
     // Idle auto-pause is "any speech," not "other-only" — we don't want
@@ -1171,6 +1228,9 @@ const metricsPanel = document.createElement('section')
 metricsPanel.innerHTML = `
   <h2>Session metrics</h2>
   <p>Stored on this phone. Exports omit conversation text unless you opt in.</p>
+  <label>Cost warning, USD <input id="cost-cap" type="text" inputmode="decimal" placeholder="Off"></label>
+  <p id="cost-cap-status">Blank turns the warning off. Applies to the next session; does not stop billing.</p>
+  <p id="metrics-cost-live">No live session.</p>
   <label><input id="metrics-transcript" type="checkbox"> Retain transcript tails for metrics export (off by default)</label><br>
   <label><input id="metrics-summary" type="checkbox"> Show end-of-session summary on glasses</label><br>
   <button id="metrics-json" type="button">Export JSON</button>
@@ -1189,9 +1249,9 @@ questionPanel.innerHTML = `
   <label><input id="question-classifier" type="checkbox"> Ask the AI about borderline questions (extra paid calls)</label>
   <label>Answer detail <select id="answer-detail"><option value="">Coach defaults</option>
   <option value="short">Short</option><option value="medium">Medium</option><option value="detailed">Detailed</option></select></label>
-  <br><label><input id="speaker-labels" type="checkbox" checked> Deepgram speaker labels (S1/S2; labels can reset between audio chunks)</label><br>
+  <br><label><input id="speaker-labels" type="checkbox"> Deepgram speaker labels (S1/S2; off by default; labels can reset between audio chunks)</label><br>
   <label><input id="others-only" type="checkbox"> Only answer questions from confirmed other speakers</label>
-  <p>Speaker changes apply to the next session. Without reliable G2 speaker tags, confirmed-other mode skips the question.</p>
+  <p>Speaker changes apply to the next session. Confirmed-other mode needs timed G2 <code>other</code> tags; it drops self-tagged words before question detection (full text fallback if the remnant does not parse). Untagged / phone-mic speech is skipped.</p>
 `
 metricsPanel.after(questionPanel)
 const questionOnly = questionPanel.querySelector<HTMLInputElement>('#question-only')!
@@ -1216,6 +1276,25 @@ questionPanel.addEventListener('change', () => {
 })
 const metricsSummary = metricsPanel.querySelector<HTMLInputElement>('#metrics-summary')!
 const metricsTranscript = metricsPanel.querySelector<HTMLInputElement>('#metrics-transcript')!
+const metricsCostLive = metricsPanel.querySelector<HTMLElement>('#metrics-cost-live')!
+const costCapInput = metricsPanel.querySelector<HTMLInputElement>('#cost-cap')!
+const costCapStatus = metricsPanel.querySelector<HTMLElement>('#cost-cap-status')!
+const COST_CAP_SETTING = 'cue:cost-cap:v1'
+let costCap: number | null = null
+costCapInput.addEventListener('change', () => {
+  const cap = parseCostCap(costCapInput.value)
+  if (cap === null && costCapInput.value.trim() !== '') {
+    costCapInput.setAttribute('aria-invalid', 'true')
+    costCapStatus.textContent = 'Enter $0.0001 to $1000 (up to four decimals) or leave blank.'
+    return
+  }
+  costCapInput.removeAttribute('aria-invalid')
+  costCap = cap
+  costCapStatus.textContent = cap === null ? 'Warning off for the next session.' : 'Warning saved for the next session. Billing will continue.'
+  void even?.setStorage(COST_CAP_SETTING, cap?.toString() ?? '').then(success => {
+    if (!success) costCapStatus.textContent = 'Warning updated for this launch, but could not be saved.'
+  }).catch(() => { costCapStatus.textContent = 'Warning updated for this launch, but could not be saved.' })
+})
 const metricsStatus = metricsPanel.querySelector<HTMLElement>('#metrics-status')!
 const metricsOutput = metricsPanel.querySelector<HTMLTextAreaElement>('#metrics-output')!
 for (const format of ['json', 'csv'] as const) {
@@ -1379,9 +1458,13 @@ async function bootstrap(): Promise<void> {
       if (q.sensitivity === 'low' || q.sensitivity === 'high') questionSensitivity.value = q.sensitivity
       answerDetail = isAnswerDetail(q.detail) ? q.detail : null
       answerDetailInput.value = answerDetail ?? ''
-      speakerLabels.checked = q.speakerLabels !== false
+      speakerLabels.checked = q.speakerLabels === true
       othersOnly.checked = q.othersOnly === true
     } catch { /* Malformed settings fall back to balanced, local detection. */ }
+    try {
+      costCap = parseCostCap(await even.getStorage(COST_CAP_SETTING) || '')
+      costCapInput.value = costCap?.toString() ?? ''
+    } catch { /* No cost cap with unavailable storage. */ }
   }
 
   // Hydrate state.
@@ -1447,6 +1530,37 @@ async function bootstrap(): Promise<void> {
   // first mic-tick. The tick keeps it fresh while mic is on; without this
   // call the battery glyph is invisible on every cold-start idle render.
   try { cachedBatteryLevel = await even.getBatteryLevel() } catch { /* ignore */ }
+
+  const harness = await loadSimHarness()
+  if (harness) {
+    const runtime = even
+    await harness.installSimHarness({
+      even: runtime,
+      applyQuestionSettings: async s => {
+        speakerLabels.checked = s.speakerLabels
+        othersOnly.checked = s.othersOnly
+        await runtime.setStorage(QUESTION_SETTINGS, JSON.stringify({
+          only: questionOnly.checked,
+          classifier: questionClassifier.checked,
+          sensitivity: selectedSensitivity(),
+          detail: answerDetail,
+          speakerLabels: s.speakerLabels,
+          othersOnly: s.othersOnly,
+        }))
+      },
+      readQuestionSettings: () => ({
+        speakerLabels: speakerLabels.checked,
+        othersOnly: othersOnly.checked,
+      }),
+      rebuildTransport: (url, token) => {
+        workerUrlInput.value = url
+        workerTokenInput.value = token
+        rebuildTransport(url, token)
+        isRealMode = !!transport?.ready
+      },
+    })
+    agreedToPrivacy = true
+  }
 
   await paint()
 }

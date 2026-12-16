@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "sessions": [
+    {
+      "mode": "trivia",
+      "audioMinutes": 1,
+      "diarizedMinutes": 0,
+      "sttSamples": 8,
+      "sttP50Ms": 2900,
+      "sttP95Ms": 4000,
+      "llmSamples": 0,
+      "llmP50Ms": null,
+      "llmP95Ms": null
+    },
+    {
+      "mode": "trivia",
+      "audioMinutes": 1,
+      "diarizedMinutes": 1,
+      "sttSamples": 8,
+      "sttP50Ms": 3100,
+      "sttP95Ms": 4200,
+      "llmSamples": 0,
+      "llmP50Ms": null,
+      "llmP95Ms": null
+    }
+  ]
+}

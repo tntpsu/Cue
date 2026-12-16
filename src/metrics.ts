@@ -49,6 +49,10 @@ export class SessionMetrics {
     return this.audioMinutes * RATES.deepgramMinute + this.diarizedMinutes * RATES.diarizationMinute + this.llmUsd
   }
 
+  estimateIncomplete() {
+    return this.missingUsage > 0 || this.sttFailures > 0 || this.llmRequests > this.llmResponses
+  }
+
   snapshot(displayFailures: number, transcript: string, mode: string, endedAt = Date.now()) {
     return {
       startedAt: this.startedAt, durationMs: Math.max(0, endedAt - this.startedAt), mode,
@@ -56,14 +60,35 @@ export class SessionMetrics {
       sttRequests: this.sttRequests, sttFailures: this.sttFailures, llmRequests: this.llmRequests,
       transport: 'http-batch', socketDrops: 0, socketReconnects: 0,
       displayFailures, questionsDetected: this.questionsDetected, questionsAnswered: this.questionsAnswered,
-      audioMinutes: this.audioMinutes, estimatedUsd: this.estimatedUsd(),
-      estimateIncomplete: this.missingUsage > 0 || this.sttFailures > 0 || this.llmRequests > this.llmResponses,
+      audioMinutes: this.audioMinutes, diarizedMinutes: this.diarizedMinutes,
+      estimatedUsd: this.estimatedUsd(),
+      estimateIncomplete: this.estimateIncomplete(),
       transcript: transcript.slice(-1500),
     }
   }
 }
 
 export type MetricsRecord = ReturnType<SessionMetrics['snapshot']>
+
+/** Compare caption (STT) latency across sessions with diarization on vs off.
+ *  Cohorts use `diarizedMinutes > 0` (labels/diarize charged for that session). */
+export function compareCaptionLatency(records: readonly MetricsRecord[]) {
+  const mid = (xs: number[]) => {
+    if (!xs.length) return null
+    const sorted = [...xs].sort((a, b) => a - b)
+    return sorted[Math.floor((sorted.length - 1) / 2)]!
+  }
+  const cohort = (diarized: boolean) => {
+    const matched = records.filter(r => r.stt.samples > 0 && (diarized ? r.diarizedMinutes > 0 : r.diarizedMinutes === 0))
+    return {
+      sessions: matched.length,
+      samples: matched.reduce((n, r) => n + r.stt.samples, 0),
+      p50Ms: mid(matched.map(r => r.stt.p50Ms).filter((v): v is number => v != null)),
+      p95Ms: mid(matched.map(r => r.stt.p95Ms).filter((v): v is number => v != null)),
+    }
+  }
+  return { labelsOn: cohort(true), labelsOff: cohort(false) }
+}
 
 export function exportMetrics(records: MetricsRecord[], includeTranscript: boolean, format: 'json' | 'csv'): string {
   const rows = records.map(({ transcript, stt, llm, ...numbers }) => ({

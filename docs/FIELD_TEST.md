@@ -21,9 +21,21 @@ starts at the first frame in the chunk, includes batching, and is measured
 for acknowledged writes only (no photon-level timestamp).
 
 Repeat the same speaker script with labels on and off. Compare caption
-p50/p95, sample counts, missed captions, and cost. In confirmed-other mode,
-alternate wearer and guest questions and repeat on phone fallback. Check that
-the guest's timed, tagged questions get answers and untagged questions do not.
+p50/p95, sample counts, missed captions, and cost. Export Session metrics
+JSON and run `node scripts/caption-latency.mjs cue-metrics.json` (cohorts
+split on `diarizedMinutes`). Unit fixture (mocked streams) shows a +200 ms
+p50 when labels are on; replace with your G2 numbers after the paired runs.
+In confirmed-other mode, alternate wearer and guest questions and repeat on
+phone fallback. Check that the guest's timed, tagged questions get answers
+and untagged questions do not. With overlapping speech, confirm self-tagged
+words are dropped before detection and that a bad filter falls back to the
+full other-lines text. On R1, long-press should open Cue's menu (not Wake
+Even AI) while Cue is foreground; double-tap still requests fresh topics.
+
+For the cost warning, set USD 0.0001 before starting a short live session.
+Verify the warning on both displays, keep asking questions after it appears,
+and start a second session to verify it resets. Compare the export with the
+provider dashboards. Costs marked partial are not a safe billing limit.
 
 On G2/R1 also check no mic permission, stop while STT is in flight, full-screen
 long/non-ASCII text, short vs long layout, cap warning, and summary. In the

@@ -17,6 +17,7 @@
 import { MODES, type ModeId } from './modes'
 import { usageOf, type TokenUsage } from './rates'
 import { ANSWER_DETAIL, type AnswerDetail } from './detail'
+import { parseWords, type TranscribedWord } from './speaker-filter'
 
 export type LlmProvider = 'anthropic' | 'openai'
 export type KeyKind = 'deepgram' | LlmProvider
@@ -49,7 +50,7 @@ export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 
 export interface DirectUtterance { speaker: number; text: string; confidence: number; startMs?: number; endMs?: number }
 export type TranscribeResult =
-  | { ok: true; text: string; utterances: DirectUtterance[] }
+  | { ok: true; text: string; utterances: DirectUtterance[]; words?: TranscribedWord[] }
   | { ok: false; status: number | null; error: string }
 export type SuggestResult =
   | { ok: true; suggestions: string[]; usage?: TokenUsage }
@@ -138,11 +139,13 @@ export async function transcribeDirect(
     }
     const json = (await resp.json()) as {
       results?: {
-        channels?: Array<{ alternatives?: Array<{ transcript?: string }> }>
+        channels?: Array<{ alternatives?: Array<{ transcript?: string; words?: unknown }> }>
         utterances?: Array<{ speaker?: number; transcript?: string; confidence?: number; start?: number; end?: number }>
       }
     }
-    const text = (json.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? '').trim()
+    const alt = json.results?.channels?.[0]?.alternatives?.[0]
+    const text = (alt?.transcript ?? '').trim()
+    const words = parseWords(alt?.words)
     const utterances = (json.results?.utterances ?? [])
       .map(u => ({
         speaker: typeof u.speaker === 'number' ? u.speaker : 0,
@@ -151,7 +154,7 @@ export async function transcribeDirect(
         ...utteranceTiming(u.start, u.end),
       }))
       .filter(u => u.text.length > 0)
-    return { ok: true, text, utterances }
+    return words ? { ok: true, text, utterances, words } : { ok: true, text, utterances }
   } catch {
     return { ok: false, status: null, error: 'Deepgram network failure. Check connection.' }
   }
