@@ -47,6 +47,10 @@ Tried IndexedDB as the storage layer for Hands Free Lift v0.2 (programs, session
 
 If your code falls back to mock-mode on any failure, the user must be able to *see* why. We had a multi-hour debug loop because the diagnostic transcript got immediately overwritten by mock script content. Pattern: keep an `err` field in your stats and render it on screen.
 
+### Android screen-lock freezes WebView audio (Even 2.5.0 / G2 2.5.0.14 / SDK 0.0.16 / Android 17)
+
+The Even Android app runs no foreground service while a Hub plugin is active, so locking the phone lets Android cache the WebView process. Audio frames stop arriving while locked and then arrive late in bursts (or stall until the screen wakes). Keep the phone screen awake during long live sessions, and make sure the plugin surfaces mic-interrupted recovery cleanly if audio stalls.
+
 ## Cloudflare Workers
 
 ### `fetch('wss://...')` returns HTTP 500

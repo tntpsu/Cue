@@ -51,6 +51,8 @@ interface FakeBridge {
   pumpFrame: (frame: Uint8Array, role?: string) => void
   /** Pump a sequence of N frames each `bytes` long, all tagged `role` (default: untagged, as on the phone mic). */
   pumpFrames: (count: number, bytes: number, role?: string) => void
+  /** Raw Even storage, for persistence and privacy assertions. */
+  storage: Record<string, string>
 }
 
 function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
@@ -92,6 +94,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
   }
   return {
     runtime,
+    storage,
     invokeTap: (src = 'glasses') => tapHandler?.(src),
     invokeDoubleTap: (src = 'glasses') => doubleTapHandler?.(src),
     invokeForeground: () => foregroundHandler?.(),
@@ -117,7 +120,7 @@ function createFakeBridge(initialBattery: number | undefined = 80): FakeBridge {
 }
 
 interface FakeFetchOpts {
-  transcribe?: () => Response
+  transcribe?: () => Response | Promise<Response>
   /** Per-call utterances to return in order. After exhausted, returns text-only. */
   utterancesQueue?: Array<Array<{ speaker: number; text: string; confidence?: number; start?: number; end?: number }>>
   /** Optional Deepgram word timings, parallel to utterancesQueue. */
@@ -260,7 +263,13 @@ describe('Cue preflight (virtual time, fake glasses and providers)', () => {
     const exported = JSON.parse(document.querySelector<HTMLTextAreaElement>('#metrics-output')!.value)
     expect(exported.sessions[0]).toMatchObject({ questionsAnswered: 60 })
     expect(exported.sessions[0]).not.toHaveProperty('transcript')
-  })
+    // No question was answered twice: every /suggest call carried a new meeting number.
+    const asked = calls!.filter(c => c.url.endsWith('/suggest')).map(c => {
+      const t = String((c.body as { transcript?: string })?.transcript ?? '')
+      return [...t.matchAll(/meeting (\d+)\?/g)].at(-1)?.[1]
+    })
+    expect(new Set(asked).size).toBe(60)
+  }, 30_000)
 
   it('warns during a network drop and clears the warning when captions recover', async () => {
     let online = false
@@ -699,5 +708,356 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       transcript: expect.stringMatching(/what time is the meeting/i),
     })
     expect(JSON.stringify(calls!.find(c => c.url.endsWith('/suggest'))?.body)).not.toMatch(/"I think/)
+  })
+})
+
+
+// ---------------------------------------------------------------------------
+// Pre-push coverage: the "untested" checklist from the v0.8.8 field-test prep.
+// Everything here runs against the real main.ts on the fake bridge; nothing
+// reaches a network or a microphone.
+// ---------------------------------------------------------------------------
+
+const WORKER = 'https://cue-worker.tullaipsu.workers.dev'
+const LIVE = {
+  'cue:privacy-agreed:v1': '1',
+  'cue:worker-url:v1': WORKER,
+  'cue:worker-token:v1': 'local-fixture-only',
+}
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
+const $ = <T extends Element = HTMLElement>(sel: string) => document.querySelector<T>(sel)!
+
+function setValue(sel: string, value: string): void {
+  const el = $<HTMLInputElement | HTMLSelectElement>(sel)
+  el.value = value
+  el.dispatchEvent(new Event('change'))
+}
+
+describe('first-run setup (keys and Worker) never opens the mic', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  function installProviderFetch(llmStatus: number, hosts: string[]): void {
+    globalThis.fetch = (async (input: string | URL) => {
+      const url = new URL(typeof input === 'string' ? input : input.toString())
+      hosts.push(url.host)
+      if (url.host === 'api.deepgram.com') return json({ results: { channels: [{ alternatives: [{ transcript: '' }] }] } })
+      if (url.host === 'api.openai.com') {
+        return llmStatus === 200 ? json({ choices: [{ message: { content: 'OK' } }] }) : json({ error: { message: 'bad key' } }, llmStatus)
+      }
+      throw new TypeError('unexpected host ' + url.host)
+    }) as unknown as typeof fetch
+  }
+
+  it('verifies valid keys against both providers, saves them, and never starts the mic', async () => {
+    const hosts: string[] = []
+    installProviderFetch(200, hosts)
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    const startMic = vi.spyOn(fake.runtime, 'startMic')
+    setValue('#llm-provider', 'openai')
+    setValue('#llm-key', 'sk-test-fixture-key')
+    setValue('#deepgram-key', 'dg-test-fixture-key')
+    $<HTMLButtonElement>('#save-keys').click()
+    await vi.waitFor(() => expect($('#keys-status').textContent).toContain('Both connections verified'))
+    expect(hosts).toEqual(['api.deepgram.com', 'api.openai.com'])
+    expect(startMic).not.toHaveBeenCalled()
+    expect(fake.micActive()).toBe(false)
+    expect(fake.storage['cue:direct-keys:v2'] ?? fake.storage['cue:llm-key:v1']).toBeTruthy()
+    expect(fake.lastRender()).toContain('Provider keys verified.')
+    expect(fake.lastRender()).not.toContain('LIVE')
+  })
+
+  it('rejects an invalid key with a visible error, stores nothing, and never starts the mic', async () => {
+    const hosts: string[] = []
+    installProviderFetch(401, hosts)
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    const startMic = vi.spyOn(fake.runtime, 'startMic')
+    setValue('#llm-provider', 'openai')
+    setValue('#llm-key', 'sk-test-wrong-key')
+    setValue('#deepgram-key', 'dg-test-fixture-key')
+    $<HTMLButtonElement>('#save-keys').click()
+    await vi.waitFor(() => expect($('#keys-status').style.color).toBe('rgb(204, 0, 0)'))
+    expect($('#keys-status').textContent).toMatch(/OpenAI|key/i)
+    expect($('#keys-status').textContent).not.toContain('sk-test-wrong-key')
+    expect(fake.lastRender()).toContain('Key check failed. See phone settings.')
+    expect(fake.storage['cue:direct-keys:v2'] ?? '').not.toContain('sk-test-wrong-key')
+    expect(fake.storage['cue:llm-key:v1'] ?? '').toBe('')
+    expect(startMic).not.toHaveBeenCalled()
+    expect(fake.micActive()).toBe(false)
+  })
+
+  it('refuses a Worker URL outside the whitelist without any request', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({ calls })
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    setValue('#worker-url', 'https://evil.example.com')
+    setValue('#worker-token', 'tok')
+    $<HTMLButtonElement>('#save-worker').click()
+    await vi.waitFor(() => expect($('#worker-status').textContent).toContain('Enter an allowed Worker URL'))
+    expect(calls).toHaveLength(0)
+    expect(fake.storage['cue:worker-url:v1'] ?? '').toBe('')
+  })
+
+  it('an unreachable Worker fails the mic tap cleanly without opening the mic', async () => {
+    let probes = 0
+    globalThis.fetch = (async (input: string | URL) => {
+      if (String(input).endsWith('/healthz')) probes++
+      throw new TypeError('Load failed')
+    }) as unknown as typeof fetch
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    const startMic = vi.spyOn(fake.runtime, 'startMic')
+    setValue('#worker-url', WORKER)
+    setValue('#worker-token', 'local-fixture-only')
+    $<HTMLButtonElement>('#save-worker').click()
+    await vi.waitFor(() => expect($('#worker-status').textContent).toContain('Saved'))
+    expect(probes).toBe(0) // saving does not touch the network
+    fake.invokeTap()
+    await vi.waitFor(() => expect(fake.lastRender()).toContain('Worker unavailable. Check phone setup.'))
+    expect(probes).toBe(1)
+    expect(startMic).not.toHaveBeenCalled()
+    expect(fake.micActive()).toBe(false)
+    expect($('#status').textContent).toContain('Worker unavailable')
+  })
+})
+
+describe('settings survive a reload (fresh main.ts boot over the same storage)', () => {
+  beforeEach(() => { vi.spyOn(console, 'log').mockImplementation(() => {}) })
+
+  it('re-hydrates question, detail, labels, cost cap, idle and Worker settings', async () => {
+    installFakeFetch({})
+    await bootMocked({ 'cue:privacy-agreed:v1': '1' })
+    setValue('#cost-cap', '0.25')
+    setValue('#idle-auto-pause-min', '3')
+    $<HTMLButtonElement>('#save-idle').click()
+    setValue('#worker-url', WORKER)
+    setValue('#worker-token', 'local-fixture-only')
+    $<HTMLButtonElement>('#save-worker').click()
+    const persisted = JSON.stringify({ only: true, detail: 'medium', speakerLabels: true, othersOnly: true, sensitivity: 'high' })
+    await vi.waitFor(() => expect(fake.storage['cue:worker-token:v1']).toBe('local-fixture-only'))
+    const snapshot = { ...fake.storage, 'cue:questions:v1': persisted }
+    expect(snapshot['cue:cost-cap:v1']).toBe('0.25')
+
+    await bootMocked(snapshot)
+    expect($<HTMLInputElement>('#cost-cap').value).toBe('0.25')
+    expect($<HTMLInputElement>('#idle-auto-pause-min').value).toBe('3')
+    expect($<HTMLInputElement>('#worker-url').value).toBe(WORKER)
+    expect($<HTMLSelectElement>('#answer-detail').value).toBe('medium')
+    const checked = [...document.querySelectorAll<HTMLInputElement>('input[type=checkbox]')].filter(c => c.checked).map(c => c.id)
+    expect(checked).toEqual(expect.arrayContaining(['speaker-labels', 'others-only']))
+    expect(fake.lastRender()).toContain('live ready')
+  })
+})
+
+describe('network drop, cooldown backoff and recovery', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  it('backs off 2s, 4s, 8s, 16s, then caps at 30s while the network stays down', async () => {
+    const attemptsAt: number[] = []
+    installFakeFetch({ transcribe: () => { attemptsAt.push(Date.now()); throw new TypeError('Load failed') } })
+    await bootMocked(LIVE)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    const pcm = new Uint8Array(CHUNK_BYTES)
+    for (let t = 0; t < 95_000; t += 250) {
+      fake.pumpFrame(pcm)
+      await vi.advanceTimersByTimeAsync(250)
+    }
+    const gaps = attemptsAt.slice(1).map((t, i) => t - attemptsAt[i]!)
+    expect(gaps.length).toBeGreaterThanOrEqual(5)
+    const expected = [2000, 4000, 8000, 16000, 30000]
+    expected.forEach((min, i) => {
+      expect(gaps[i]!).toBeGreaterThanOrEqual(min)
+      expect(gaps[i]!).toBeLessThan(min + 1000)
+    })
+    expect(fake.lastRender()).toContain('ERR no connection')
+    expect($('#status').textContent).toContain('Transcription failing')
+    expect(fake.micActive()).toBe(true)
+  })
+
+  it('recovers on the next good chunk and resets the backoff', async () => {
+    let online = false
+    const attemptsAt: number[] = []
+    installFakeFetch({ transcribe: () => {
+      attemptsAt.push(Date.now())
+      if (!online) throw new TypeError('Load failed')
+      return Response.json({ ok: true, text: 'Are we back online?', utterances: [] })
+    } })
+    await bootMocked(LIVE)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    const pcm = new Uint8Array(CHUNK_BYTES)
+    for (let t = 0; t < 10_000; t += 250) { fake.pumpFrame(pcm); await vi.advanceTimersByTimeAsync(250) }
+    expect(fake.lastRender()).toContain('ERR no connection')
+    online = true
+    for (let t = 0; t < 10_000; t += 250) { fake.pumpFrame(pcm); await vi.advanceTimersByTimeAsync(250) }
+    expect(fake.lastRender()).not.toContain('ERR no connection')
+    expect(fake.lastRender()).toContain('Are we back online?')
+    expect($('#status').textContent).not.toContain('Transcription failing')
+    // After recovery a fresh drop starts the ladder again at 2 s, not 30 s.
+    online = false
+    const before = attemptsAt.length
+    for (let t = 0; t < 4_000; t += 250) { fake.pumpFrame(pcm); await vi.advanceTimersByTimeAsync(250) }
+    const after = attemptsAt.slice(before)
+    expect(after.length).toBeGreaterThanOrEqual(2)
+    expect(after[1]! - after[0]!).toBeLessThan(3000)
+  })
+})
+
+describe('mic permission, interruption and stopping mid-transcription', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  it('mic permission denied: no session, a glasses notice, and no uploads', async () => {
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({ calls })
+    await bootMocked(LIVE)
+    fake.runtime.startMic = async () => false
+    fake.invokeTap()
+    await vi.waitFor(() => expect(fake.lastRender()).toContain('Mic unavailable. Check permissions.'))
+    expect(fake.micActive()).toBe(false)
+    expect(fake.lastRender()).not.toContain('LIVE')
+    expect(calls!.filter(c => isTranscribe(c.url))).toHaveLength(0)
+    // The next tap retries cleanly once permission is granted.
+    fake.runtime.startMic = async (h) => { void h; return true }
+    fake.invokeTap()
+    await vi.waitFor(() => expect(fake.lastRender()).toContain('LIVE'))
+  })
+
+  it('stopping while a transcription is in flight ends cleanly and the late reply never repaints the session', async () => {
+    let release: (r: Response) => void = () => {}
+    const calls: FakeFetchOpts['calls'] = []
+    installFakeFetch({ calls, transcribe: () => new Promise<Response>(r => { release = r }) })
+    await bootMocked(LIVE)
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(50)
+    expect(calls!.filter(c => isTranscribe(c.url))).toHaveLength(1)
+    fake.invokeTap() // stop while the POST is pending
+    await vi.advanceTimersByTimeAsync(100)
+    expect(fake.micActive()).toBe(false)
+    release(Response.json({ ok: true, text: 'What is the late answer?', utterances: [] }))
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.micActive()).toBe(false)
+    expect(fake.lastRender()).not.toContain('LIVE')
+    expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(0)
+    // A new session starts clean (no stale late transcript on screen).
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    expect(fake.micActive()).toBe(true)
+    expect(fake.lastRender()).not.toContain('late answer')
+  })
+
+  it('idle auto-pause stops the mic after the configured quiet minutes', async () => {
+    installFakeFetch({ transcribe: () => Response.json({ ok: true, text: '', utterances: [] }) })
+    await bootMocked({ ...LIVE, 'cue:idle-auto-pause-min:v1': '1' })
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    for (let t = 0; t < 70_000; t += 2_500) {
+      fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+      await vi.advanceTimersByTimeAsync(2_500)
+    }
+    expect(fake.micActive()).toBe(false)
+    expect(fake.lastRender()).toContain('Auto-paused after 1 min idle')
+  })
+})
+
+describe('cost display resets with each session', () => {
+  beforeEach(() => { vi.spyOn(console, 'log').mockImplementation(() => {}) })
+
+  it('cap warning shows on glasses and phone, then a new session starts at zero without it', async () => {
+    installFakeFetch({ utterancesQueue: [[{ speaker: 0, text: 'What time is the meeting?' }]] })
+    await bootMocked({ ...LIVE, 'cue:cost-cap:v1': '0.0001' })
+    vi.useFakeTimers()
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fake.lastRender()).toContain('Cost cap reached:')
+    expect($('#metrics-cost-live').textContent).toContain('Cost cap reached:')
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    expect($('#metrics-cost-live').textContent).toContain('Last session:')
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(1_100)
+    expect(fake.lastRender()).toContain('Cost: $0.0000 est.')
+    expect(fake.lastRender()).not.toContain('Cost cap reached')
+    expect($('#metrics-cost-live').textContent).toContain('Cost: $0.0000 est.')
+  })
+})
+
+describe('metrics export and transcript privacy', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    URL.createObjectURL ??= (() => 'blob:x') as typeof URL.createObjectURL
+    URL.revokeObjectURL ??= (() => {}) as typeof URL.revokeObjectURL
+  })
+
+  async function oneSession(text: string): Promise<void> {
+    installFakeFetch({ transcribe: () => Response.json({ ok: true, text, utterances: [] }) })
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(100)
+    fake.pumpFrame(new Uint8Array(CHUNK_BYTES))
+    await vi.advanceTimersByTimeAsync(5_000)
+    fake.invokeTap()
+    await vi.advanceTimersByTimeAsync(200)
+  }
+
+  async function exportAs(format: 'json' | 'csv'): Promise<string> {
+    $<HTMLButtonElement>('#metrics-' + format).click()
+    await vi.advanceTimersByTimeAsync(20)
+    return $<HTMLTextAreaElement>('#metrics-output').value
+  }
+
+  it('keeps transcripts out of storage and both exports until opted in, then clears them', async () => {
+    await bootMocked(LIVE)
+    vi.useFakeTimers()
+    await oneSession('Where did you grow up exactly?')
+    expect(fake.storage['cue:metrics:v1']).not.toContain('grow up')
+    const json1 = JSON.parse(await exportAs('json'))
+    expect(json1.sessions).toHaveLength(1)
+    expect(JSON.stringify(json1)).not.toContain('grow up')
+    expect(json1.sessions[0]).not.toHaveProperty('transcript')
+    const csv1 = await exportAs('csv')
+    expect(csv1.split(/\r?\n/)).toHaveLength(2)
+    expect(csv1.split(/\r?\n/)[0]).not.toContain('transcript')
+    expect(csv1).not.toContain('grow up')
+
+    $<HTMLInputElement>('#metrics-transcript').click() // opt in
+    await oneSession('What is your favorite trail?')
+    expect(fake.storage['cue:metrics:v1']).toContain('favorite trail')
+    expect(await exportAs('json')).toContain('favorite trail')
+    const csv2 = await exportAs('csv')
+    expect(csv2.split(/\r?\n/)[0]).toContain('transcript')
+    expect(csv2).toContain('favorite trail')
+
+    $<HTMLButtonElement>('#metrics-clear').click()
+    await vi.advanceTimersByTimeAsync(20)
+    expect(JSON.parse(fake.storage['cue:metrics:v1']!)).toEqual([])
+    expect($<HTMLTextAreaElement>('#metrics-output').value).toBe('')
+    expect($<HTMLTextAreaElement>('#metrics-output').hidden).toBe(true)
+  })
+
+  it('session history clear removes stored transcripts', async () => {
+    await bootMocked(LIVE)
+    vi.useFakeTimers()
+    await oneSession('Do you want to grab coffee later?')
+    expect(fake.storage['cue:session-history:v1'] ?? '').toContain('grab coffee')
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    $<HTMLButtonElement>('#session-history-clear').click()
+    await vi.advanceTimersByTimeAsync(20)
+    expect(fake.storage['cue:session-history:v1'] ?? '[]').not.toContain('grab coffee')
   })
 })

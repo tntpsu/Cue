@@ -16,6 +16,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Worker integration tests
+        run: |
+          npm --prefix worker-template ci
+          npm run test:worker
       - name: app.json lint
         run: node scripts/lint-app-json.mjs
       - name: Check shared quirks
