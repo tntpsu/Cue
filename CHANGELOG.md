@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.10
+
+- Calibrate me (phone button and glasses hold-menu) now checks the active settings first and explains what to change when Deepgram speaker labels are off or confirmed-other mode is on.
+- Send recent turns to the LLM labeled Me:/Them: and roll older conversation into a short background summary.
+
+## 0.8.9
+
+- Add a network-drop retry cooldown so repeated failures back off instead of retrying immediately.
+- Polish the store listing, KNOWN_QUIRKS.md, and TESTS.md, run Worker tests in CI, and expand pre-push test coverage.
+
 ## 0.8.8
 
 - Default Deepgram speaker labels (S1/S2) off; keep confirmed-other answering.

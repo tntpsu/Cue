@@ -189,10 +189,11 @@ export function parseNumberedList(text: string): string[] {
 }
 
 export async function suggestDirect(
-  params: { provider: LlmProvider; apiKey: string; systemPrompt: string; transcript: string; signal?: AbortSignal },
+  params: { provider: LlmProvider; apiKey: string; systemPrompt: string; transcript: string; signal?: AbortSignal; maxTokens?: number },
   fetchImpl: FetchLike = fetch,
 ): Promise<SuggestResult> {
   const { provider, apiKey, systemPrompt, transcript, signal } = params
+  const maxTokens = params.maxTokens && params.maxTokens > 0 ? Math.floor(params.maxTokens) : 200
   const userContent = provider === 'anthropic'
     ? `Recent conversation transcript (the other person's voice):\n\n"${transcript}"\n\nSuggestions:`
     : `Recent conversation transcript:\n\n"${transcript}"\n\nSuggestions:`
@@ -208,7 +209,7 @@ export async function suggestDirect(
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            model: DIRECT_MODELS.anthropic, max_tokens: 200, system: systemPrompt,
+            model: DIRECT_MODELS.anthropic, max_tokens: maxTokens, system: systemPrompt,
             messages: [{ role: 'user', content: userContent }],
           }),
           signal,
@@ -220,7 +221,7 @@ export async function suggestDirect(
           method: 'POST',
           headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            model: DIRECT_MODELS.openai, max_tokens: 200,
+            model: DIRECT_MODELS.openai, max_tokens: maxTokens,
             messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }],
           }),
           signal,

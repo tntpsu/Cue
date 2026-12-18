@@ -186,6 +186,7 @@ async function handleSuggest(request: Request, env: Env): Promise<Response> {
     transcript?: string
     customPrompt?: string
     recentSuggestions?: string[]
+    maxTokens?: number
   }
   try {
     body = (await request.json()) as typeof body
@@ -204,13 +205,17 @@ async function handleSuggest(request: Request, env: Env): Promise<Response> {
     ? `\n\nDO NOT repeat any of these recent suggestions verbatim or near-verbatim — find a different angle:\n${recent.map(s => `- ${s}`).join('\n')}`
     : ''
   const systemPrompt = baseSystem + dedupeNote
+  // Optional small output cap (Cue's rolling-summary calls send ~160).
+  const maxTokens = typeof body.maxTokens === 'number' && Number.isFinite(body.maxTokens)
+    ? Math.min(400, Math.max(16, Math.floor(body.maxTokens)))
+    : 200
 
   // Anthropic-first; OpenAI fallback if no Anthropic key is set.
   if (env.ANTHROPIC_API_KEY) {
-    return await callAnthropic(env.ANTHROPIC_API_KEY, systemPrompt, body.transcript)
+    return await callAnthropic(env.ANTHROPIC_API_KEY, systemPrompt, body.transcript, maxTokens)
   }
   if (env.OPENAI_API_KEY) {
-    return await callOpenAI(env.OPENAI_API_KEY, systemPrompt, body.transcript)
+    return await callOpenAI(env.OPENAI_API_KEY, systemPrompt, body.transcript, maxTokens)
   }
   return jsonResponse(500, { ok: false, error: 'no LLM API key configured (set ANTHROPIC_API_KEY or OPENAI_API_KEY)' })
 }
@@ -235,6 +240,7 @@ async function callAnthropic(
   apiKey: string,
   systemPrompt: string,
   transcript: string,
+  maxTokens = 200,
 ): Promise<Response> {
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -245,7 +251,7 @@ async function callAnthropic(
     },
     body: JSON.stringify({
       model: 'claude-haiku-4-5',
-      max_tokens: 200,
+      max_tokens: maxTokens,
       system: systemPrompt,
       messages: [
         {
@@ -269,6 +275,7 @@ async function callOpenAI(
   apiKey: string,
   systemPrompt: string,
   transcript: string,
+  maxTokens = 200,
 ): Promise<Response> {
   const res = await fetch('https://api.openai.com/v1/chat/completions', {
     method: 'POST',
@@ -278,7 +285,7 @@ async function callOpenAI(
     },
     body: JSON.stringify({
       model: 'gpt-4o-mini',
-      max_tokens: 200,
+      max_tokens: maxTokens,
       messages: [
         { role: 'system', content: systemPrompt },
         {

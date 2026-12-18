@@ -31,6 +31,8 @@ export class SessionMetrics {
   audioMinutes = 0
   diarizedMinutes = 0
   llmRequests = 0
+  /** Subset of llmRequests spent on rolling conversation summaries. */
+  summaryRequests = 0
   missingUsage = 0
   llmUsd = 0
   questionsDetected = 0
@@ -57,7 +59,7 @@ export class SessionMetrics {
     return {
       startedAt: this.startedAt, durationMs: Math.max(0, endedAt - this.startedAt), mode,
       stt: this.stt.summary(), llm: this.llm.summary(),
-      sttRequests: this.sttRequests, sttFailures: this.sttFailures, llmRequests: this.llmRequests,
+      sttRequests: this.sttRequests, sttFailures: this.sttFailures, llmRequests: this.llmRequests, summaryRequests: this.summaryRequests,
       transport: 'http-batch', socketDrops: 0, socketReconnects: 0,
       displayFailures, questionsDetected: this.questionsDetected, questionsAnswered: this.questionsAnswered,
       audioMinutes: this.audioMinutes, diarizedMinutes: this.diarizedMinutes,
