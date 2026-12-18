@@ -468,12 +468,46 @@ dropSelfAudioInput.addEventListener('change', async () => {
   await setDropSelfAudio(dropSelfAudio)
 })
 
+let calibrateStatusTimer: number | undefined
+function showCalibrateStatus(text: string, color: string, ms: number): void {
+  if (calibrateStatusTimer !== undefined) window.clearTimeout(calibrateStatusTimer)
+  calibrateStatus.style.color = color
+  calibrateStatus.textContent = text
+  calibrateStatusTimer = window.setTimeout(() => { calibrateStatus.textContent = '' }, ms)
+}
+
+// Why calibration cannot anchor anything right now, or null if it can.
+// onTranscript only anchors when sessionSpeakerLabels && !sessionOthersOnly,
+// and those are snapshotted from the checkboxes at mic-on. While idle, the
+// checkboxes are what the next session will use.
+function calibrationBlockedReason(): 'others-only' | 'labels-off' | null {
+  const labels = micOn ? sessionSpeakerLabels : speakerLabels.checked
+  const others = micOn ? sessionOthersOnly : othersOnly.checked
+  if (others) return 'others-only'
+  if (!labels) return 'labels-off'
+  return null
+}
+
 async function beginCalibration(): Promise<void> {
+  const blocked = calibrationBlockedReason()
+  if (blocked) {
+    // Never arm a timer that cannot save anything; say why instead.
+    calibratingNow = false
+    await setCalibrating(false)
+    if (blocked === 'others-only') {
+      showCalibrateStatus("Calibrate me isn't used in confirmed-other mode (uses G2 speaker tag).", '#c60', 12_000)
+      setGlassesNotice('Calibrate n/a: confirmed-other uses G2 tag', 8_000)
+    } else {
+      showCalibrateStatus(micOn
+        ? 'Deepgram speaker labels were off when the mic started. Turn on Deepgram speaker labels, then restart the mic before calibrating.'
+        : 'Turn on Deepgram speaker labels before calibrating.', '#c60', 12_000)
+      setGlassesNotice(micOn ? 'Calibrate: turn on Deepgram labels, restart mic' : 'Calibrate: turn on Deepgram speaker labels', 8_000)
+    }
+    return
+  }
   await setCalibrating(true)
   calibratingNow = true
-  calibrateStatus.style.color = '#2a2'
-  calibrateStatus.textContent = 'Listening for your voice — say "this is me" within ~10s.'
-  window.setTimeout(() => { calibrateStatus.textContent = '' }, 12_000)
+  showCalibrateStatus('Listening for your voice — say "this is me" within ~10s.', '#2a2', 12_000)
   setGlassesNotice(micOn ? 'Calibrating: say "this is me"' : 'Calibrating: tap for mic, say "this is me"', 12_000)
 }
 
