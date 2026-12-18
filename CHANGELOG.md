@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.9
+
+- Add a network-drop retry cooldown so repeated failures back off instead of retrying immediately.
+- Polish the store listing, KNOWN_QUIRKS.md, and TESTS.md, run Worker tests in CI, and expand pre-push test coverage.
+
 ## 0.8.8
 
 - Default Deepgram speaker labels (S1/S2) off; keep confirmed-other answering.

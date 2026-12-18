@@ -1,4 +1,4 @@
-# TESTS — coverage matrix (Cue v0.8.8)
+# TESTS — coverage matrix (Cue v0.8.9)
 
 Last updated: 2026-12-17 (v0.8.8 pre-push polish: network-drop cooldown, expanded preflight/DOM/G2-fit tests, Worker integration in CI).
 

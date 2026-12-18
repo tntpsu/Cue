@@ -4,7 +4,7 @@
 
 A multi-mode conversation coach for Even Realities G2 smart glasses. Listens to the conversation, surfaces 2-3 suggested responses on the display in real time. Pick a mode (Date / Argue calm / Sales close / Sting / Listen well / Interview / Trivia / Custom) to shape the suggestions. The app never speaks for you — it offers cues you say in your own voice.
 
-## Status: v0.8.8 (speakers + others-only filter)
+## Status: v0.8.9 (pre-push polish: network-drop retry cooldown)
 
 Deepgram speaker labels (S1/S2) are **off by default** (enable in Question
 detection). Labels are short, chunk-local, and start a new caption turn on
