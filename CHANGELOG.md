@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.10
+
+- Calibrate me (phone button and glasses hold-menu) now checks the active settings first and explains what to change when Deepgram speaker labels are off or confirmed-other mode is on.
+- Send recent turns to the LLM labeled Me:/Them: and roll older conversation into a short background summary.
+
 ## 0.8.9
 
 - Add a network-drop retry cooldown so repeated failures back off instead of retrying immediately.
