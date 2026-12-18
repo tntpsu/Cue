@@ -484,13 +484,14 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     expect(out).toMatch(/\[S1 \(you\)\] I had a long day/)
     expect(out).toMatch(/\[S2\] tell me about the meeting/)
 
-    // /suggest payload's transcript field must NOT contain wearer's text.
+    // /suggest payload now carries Me:/Them: labeled context so the LLM
+    // knows what the wearer already said (was: wearer text excluded).
     const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
     expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
     const lastSuggest = suggestCalls[suggestCalls.length - 1]!
     const transcript = (lastSuggest.body as { transcript: string }).transcript
-    expect(transcript).not.toMatch(/I had a long day/)
-    expect(transcript).toMatch(/tell me about the meeting/)
+    expect(transcript).toMatch(/Me: I had a long day/)
+    expect(transcript).toMatch(/Them \[S2\]: tell me about the meeting/)
   })
 
   it('flushes a trailing partial chunk when mic is toggled off', async () => {
@@ -554,8 +555,8 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
     const suggestCalls = calls!.filter(c => c.url.endsWith('/suggest'))
     expect(suggestCalls.length).toBeGreaterThanOrEqual(1)
     const transcript = (suggestCalls[suggestCalls.length - 1]!.body as { transcript: string }).transcript
-    expect(transcript).not.toMatch(/I had a long day/)
-    expect(transcript).toMatch(/tell me about the meeting/)
+    expect(transcript).toMatch(/Me: I had a long day/)
+    expect(transcript).toMatch(/Them \[S2\]: tell me about the meeting/)
   })
 
   it('v0.8.0: the tag beats a wrong picker, and ids that restart per chunk do not confuse it', async () => {
@@ -643,7 +644,7 @@ describe('Cue audio pipeline (fake bridge + mocked worker)', () => {
       await vi.waitFor(() => expect(calls!.filter(c => c.url.endsWith('/transcribe?diarize=0'))).toHaveLength(index + 1))
     }
     await vi.waitFor(() => expect(calls!.filter(c => c.url.endsWith('/suggest'))).toHaveLength(1))
-    expect(calls!.find(c => c.url.endsWith('/suggest'))?.body).toMatchObject({ transcript: 'What time is the meeting?' })
+    expect(calls!.find(c => c.url.endsWith('/suggest'))?.body).toMatchObject({ transcript: expect.stringContaining('Question to answer:\nWhat time is the meeting?') })
     expect(fake.lastRender()).toContain('[OTHER] What time is the meeting?')
     expect(fake.lastRender()).not.toContain('[S1]')
   })

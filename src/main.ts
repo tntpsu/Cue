@@ -55,6 +55,7 @@ import { costLimitReached, formatCost, parseCostCap } from './cost-cap'
 import { CLASSIFIER_PROMPT, classifierAnswer, isQuestion, questionScore, type QuestionSensitivity } from './questions'
 import { ANSWER_DETAIL, displayFrame, displayRows, isAnswerDetail, type AnswerDetail } from './detail'
 import { captionSpeakerTag, chooseQuestionText } from './speaker-filter'
+import { RollingSummary, buildSuggestionTranscript, SUMMARY_SYSTEM_PROMPT, SUMMARY_MAX_TOKENS, type SpeakerSide } from './summary'
 import {
   appendTurn,
   batteryHeaderSuffix,
@@ -202,6 +203,8 @@ let sessionSuggestionCount = 0
 // in utterance.ts (appendTurn / pruneTurns / speakerLabel) — covered
 // by unit tests there.
 const conversation: ConversationTurn[] = []
+// Me:/Them: labeled context + rolling summary of older turns for the LLM.
+const rollingSummary = new RollingSummary()
 const MAX_DISPLAYED_TURNS = 4
 
 // Phone-side fetch debug log. Captures every /transcribe + /suggest
@@ -787,6 +790,7 @@ async function toggleMic(): Promise<void> {
     lastTranscript = ''
     liveTranscript = ''
     conversation.length = 0
+    rollingSummary.reset()
     recentSuggestionsRing.length = 0
     proactiveActive = false
     consecutiveChunkFailures = 0
@@ -911,6 +915,7 @@ async function micTick(): Promise<void> {
 async function startRealSession(active: CueTransport): Promise<void> {
   if (!even) return
   liveTranscript = ''
+  rollingSummary.reset()
   lastSuggestionAt = 0
   attributionStats = emptyAttributionStats()
   // Transport now uses chunked HTTP POST instead of WebSocket (the WebView
@@ -1024,8 +1029,18 @@ function onTranscriptFrame(e: TranscriptEvent): void {
     const other = sessionOthersOnly && confirmedOther(u, e.roles ?? [])
     const usePicker = sessionSpeakerLabels && !sessionOthersOnly
     const wearer = !other && (verdict?.wearer ?? (usePicker && wearerSpeakerId >= 0 && u.speaker === wearerSpeakerId))
-    return { speaker: u.speaker, text: u.text, wearer, other }
+    // Me vs Them for the LLM context. "them" only when something attributed
+    // the turn to another speaker (G2 tag says not-wearer, confirmed-other,
+    // or the calibrated picker names a different id); otherwise unknown.
+    const side: SpeakerSide = wearer ? 'me'
+      : other || verdict?.wearer === false ? 'them'
+      : usePicker && wearerSpeakerId >= 0 && u.speaker !== wearerSpeakerId ? 'them'
+      : 'unknown'
+    return { speaker: u.speaker, text: u.text, wearer, other, side }
   })
+  rollingSummary.setLabelOptions({ speakerLabels: sessionSpeakerLabels })
+  for (const t of turns) rollingSummary.addTurn({ side: t.side, speaker: t.speaker, text: t.text })
+  maybeRollSummary()
 
   // Deepgram numbers speakers within each batch; don't merge across batches.
   // Short S1–S9 tags; speaker change starts a new turn (no mid-line merge).
@@ -1072,6 +1087,30 @@ function onTranscriptFrame(e: TranscriptEvent): void {
   const ownerMetrics = micOn ? metrics : null
   void paint(false, () => {
     if (ownerMetrics && metrics === ownerMetrics && capturedAt !== undefined) ownerMetrics.stt.add(performance.now() - capturedAt)
+  })
+}
+
+// Fire-and-forget rolling summary. Serialized inside RollingSummary; failures
+// are silent (previous summary kept, retried later) so the glasses never show
+// summary noise. Skipped once the session cost cap is reached.
+function maybeRollSummary(): void {
+  const active = sessionTransport
+  if (!active || !micOn || capReached) return
+  const owner = sessionId
+  const requestMetrics = metrics
+  rollingSummary.maybeSummarize(async input => {
+    const t = performance.now()
+    if (requestMetrics) { requestMetrics.llmRequests++; requestMetrics.summaryRequests++ }
+    const r = await active.requestSuggestions({
+      mode: 'custom',
+      transcript: input,
+      customPrompt: SUMMARY_SYSTEM_PROMPT,
+      maxTokens: SUMMARY_MAX_TOKENS,
+    })
+    if (requestMetrics) requestMetrics.answer(performance.now() - t, r.ok ? r.usage : undefined, true)
+    if (owner !== sessionId) return { ok: false }
+    if (!r.ok) return { ok: false }
+    return { ok: true, text: r.suggestions.join('\n') }
   })
 }
 
@@ -1122,7 +1161,12 @@ async function maybeRequestSuggestions(): Promise<void> {
     if (requestMetrics) requestMetrics.llmRequests++
     const result = await active.requestSuggestions({
       mode,
-      transcript: onlyQuestions ? askedText : liveTranscript,
+      transcript: buildSuggestionTranscript({
+        summary: rollingSummary.summary(),
+        recentLabeled: rollingSummary.recentLabeled(),
+        question: onlyQuestions ? askedText : undefined,
+        fallback: onlyQuestions ? askedText : liveTranscript,
+      }),
       customPrompt,
       detail: answerDetail ?? undefined,
       // v0.4.2: send recent suggestions so worker can dedupe — no LLM

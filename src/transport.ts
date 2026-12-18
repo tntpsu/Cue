@@ -72,6 +72,8 @@ export interface CueTransport {
     /** v0.4.2: rolling list of recent suggestions; worker adds a "don't repeat these" instruction to the LLM prompt. */
     recentSuggestions?: string[]
     detail?: AnswerDetail
+    /** Output cap override (rolling-summary calls use a small cap). */
+    maxTokens?: number
   }) => Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
   /** Diagnostic stats — used by the UI to show whether audio is flowing. */
   stats: () => { framesReceived: number; bytesReceived: number; chunksFlushed: number; chunksOk: number; lastError: string; audioMs: number; diarizedMs: number }
@@ -137,7 +139,7 @@ interface TransportBackend {
     | { ok: true; text: string; utterances: TranscriptUtterance[]; words?: TranscribedWord[]; diarized?: boolean }
     | { ok: false; status: number | null; error: string }
   >
-  suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[]; detail?: AnswerDetail }):
+  suggest(params: { mode: string; transcript: string; customPrompt?: string; recentSuggestions?: string[]; detail?: AnswerDetail; maxTokens?: number }):
     Promise<{ ok: true; suggestions: string[]; usage?: TokenUsage } | { ok: false; error: string }>
 }
 
@@ -210,7 +212,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
         diarized: json.diarized !== false,
       }
     },
-    async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
+    async suggest({ mode, transcript, customPrompt, recentSuggestions, detail, maxTokens }) {
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 12_000)
       try {
@@ -220,6 +222,7 @@ function workerBackend(workerUrl: string, bearerToken: string): TransportBackend
           body: JSON.stringify({
             mode, transcript, customPrompt: detail ? buildSystemPrompt({ mode, customPrompt, detail }) : customPrompt?.slice(0, 6000),
             recentSuggestions: recentSuggestions?.slice(-12).map(s => s.slice(0, 240)),
+            ...(maxTokens ? { maxTokens } : {}),
           }),
           signal: ctrl.signal,
           redirect: 'error',
@@ -253,7 +256,7 @@ function directBackend(keys: DirectKeys): TransportBackend {
     async transcribe(chunk, diarize) {
       return transcribeDirect(chunk, keys.deepgramKey.trim(), fetch, AbortSignal.timeout(15_000), diarize)
     },
-    async suggest({ mode, transcript, customPrompt, recentSuggestions, detail }) {
+    async suggest({ mode, transcript, customPrompt, recentSuggestions, detail, maxTokens }) {
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), 12_000)
       try {
@@ -263,6 +266,7 @@ function directBackend(keys: DirectKeys): TransportBackend {
           systemPrompt: buildSystemPrompt({ mode, customPrompt, recentSuggestions, detail }),
           transcript,
           signal: ctrl.signal,
+          ...(maxTokens ? { maxTokens } : {}),
         })
         return r.ok ? r : { ok: false as const, error: r.error }
       } finally {
@@ -471,9 +475,9 @@ function createChunkedTransport(backend: TransportBackend, notReadyMessage: stri
     stats() {
       return { framesReceived, bytesReceived, chunksFlushed, chunksOk, lastError, audioMs, diarizedMs }
     },
-    async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions, detail }) {
+    async requestSuggestions({ mode, transcript, customPrompt, recentSuggestions, detail, maxTokens }) {
       if (!ready) return { ok: false as const, error: notReadyMessage }
-      return backend.suggest({ mode, transcript, customPrompt, recentSuggestions, detail })
+      return backend.suggest({ mode, transcript, customPrompt, recentSuggestions, detail, maxTokens })
     },
   }
 }
